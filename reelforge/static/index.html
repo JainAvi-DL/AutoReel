@@ -111,7 +111,7 @@ video{width:100%;border-radius:12px;background:#000;aspect-ratio:9/16;object-fit
 .badge{display:inline-flex;align-items:center;gap:6px;padding:4px 11px;border-radius:99px;font-size:12px;font-weight:600;border:1px solid var(--line2);background:var(--panel2)}
 .badge.running{color:var(--accent);border-color:#5c4f12;background:#221e0b}
 .badge.done,.badge.published{color:#6fdc80;border-color:#1d4a26;background:#0d1f11}
-.badge.awaiting_approval,.badge.waiting{color:#bcb2ff;border-color:#3b3470;background:#17142b}
+.badge.awaiting_approval,.badge.waiting,.badge.ready_for_upload{color:#bcb2ff;border-color:#3b3470;background:#17142b}
 .badge.failed,.badge.rejected{color:var(--bad);border-color:#5a2c2f;background:#241113}
 .kpis.compact{grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
 .kpis.compact .card{padding:12px 14px}.kpis.compact .v{font-size:21px}
@@ -179,6 +179,7 @@ video{width:100%;border-radius:12px;background:#000;aspect-ratio:9/16;object-fit
     <button class="nav on" data-v="overview">◉ Pipeline</button>
     <a class="nav" href="/studio" style="text-decoration:none">🎬 Live studio <span class="cnt" style="background:#e24d8b;color:#fff">NEW</span></a>
     <button class="nav" data-v="queue">✓ Approval queue <span class="cnt" id="qcnt" hidden>0</span></button>
+    <button class="nav" data-v="ready">⇧ Ready for upload <span class="cnt" id="rcnt" hidden>0</span></button>
     <button class="nav" data-v="library">▤ Library &amp; analytics</button>
     <button class="nav" data-v="trends">↗ Trend radar</button>
     <button class="nav" data-v="runs">⟳ Run history</button>
@@ -190,7 +191,7 @@ video{width:100%;border-radius:12px;background:#000;aspect-ratio:9/16;object-fit
     <div class="top">
       <div><h1 id="vtitle">Pipeline</h1><div class="sub" id="vsub">Trend → Script → Critic → 60fps Video → Metadata → Instagram</div></div>
       <div class="pills">
-        <span class="pill" id="p-llm"><span class="dot"></span>Claude</span>
+        <span class="pill" id="p-llm"><span class="dot"></span>AI</span>
         <span class="pill" id="p-px"><span class="dot"></span>Stock photos</span>
         <span class="pill" id="p-sch"><span class="dot"></span>Scheduler</span>
         <span class="pill" id="p-mode"><span class="dot"></span>Publish</span>
@@ -216,6 +217,9 @@ video{width:100%;border-radius:12px;background:#000;aspect-ratio:9/16;object-fit
 
     <!-- QUEUE -->
     <section class="view" id="v-queue"><div class="grid queue" id="queue"></div></section>
+
+    <!-- READY FOR UPLOAD -->
+    <section class="view" id="v-ready"><div class="grid queue" id="ready"></div></section>
 
     <!-- LIBRARY -->
     <section class="view" id="v-library">
@@ -263,25 +267,27 @@ const META={
   metadata:["#️⃣","Title & hashtags","Title, caption, 3-tier hashtags, best posting time"],
   upload:["📤","Instagram upload","Approval gate, then browser automation posts the reel"]};
 const STLABEL={pending:"Queued",running:"Running",done:"Done",failed:"Failed",skipped:"Skipped",waiting:"Awaiting approval"};
-const STATUSDOT={published:"g",awaiting_approval:"w",running:"w",failed:"b",rejected:"b",uploading:"w"};
+const STATUSDOT={published:"g",awaiting_approval:"w",ready_for_upload:"w",running:"w",failed:"b",rejected:"b",uploading:"w"};
 const SICON={done:"✓",failed:"✕",skipped:"–",running:"",pending:""};
 let S=null, run=null, follow=true, progress={}, ui={}, previewTs=0, focus=null;
 
 /* ---------- navigation ---------- */
-const TITLES={overview:["Pipeline","Every stage of the run, live"],queue:["Approval queue","Review, edit and publish finished reels"],library:["Library & analytics","Performance feedback loop"],trends:["Trend radar","Raw signals from Google Trends, Reddit, Hacker News and Wikipedia"],runs:["Run history","Every pipeline execution"],settings:["Settings","Channel, model, video and publishing options"]};
+const TITLES={overview:["Pipeline","Every stage of the run, live"],queue:["Approval queue","Review and approve finished reels"],ready:["Ready for upload","Approved reels waiting for you to publish"],library:["Library & analytics","Performance feedback loop"],trends:["Trend radar","Raw signals from Google Trends, Reddit, Hacker News and Wikipedia"],runs:["Run history","Every pipeline execution"],settings:["Settings","Channel, model, video and publishing options"]};
 $$(".nav").forEach(b=>b.onclick=()=>show(b.dataset.v));
 function show(v){$$(".nav").forEach(b=>b.classList.toggle("on",b.dataset.v===v));$$(".view").forEach(x=>x.classList.toggle("on",x.id==="v-"+v));
   $("#vtitle").textContent=TITLES[v][0];$("#vsub").textContent=TITLES[v][1];
-  ({queue:loadQueue,library:loadLibrary,trends:loadTrends,runs:loadRuns,settings:loadSettings})[v]?.();}
+  ({queue:loadQueue,ready:loadReady,library:loadLibrary,trends:loadTrends,runs:loadRuns,settings:loadSettings})[v]?.();}
 
 /* ---------- global state ---------- */
 async function refresh(){
   S=await api("/api/state");
   const k=S.kpis;
-  $("#kpis").innerHTML=[["Runs",k.runs],["Success rate",k.success_rate+"%"],["Published",k.published],["Awaiting approval",k.awaiting],["Avg critic score",k.avg_score||"–"],["Total views",fmt(k.total_views)],["Avg run time",k.avg_render_min?k.avg_render_min+" min":"–"]]
+  $("#kpis").innerHTML=[["Runs",k.runs],["Success rate",k.success_rate+"%"],["Published",k.published],["Awaiting approval",k.awaiting],["Ready to upload",k.ready??0],["Avg critic score",k.avg_score||"–"],["Total views",fmt(k.total_views)],["Avg run time",k.avg_render_min?k.avg_render_min+" min":"–"]]
     .map(([l,v])=>`<div class="card kpi"><div class="v">${esc(v)}</div><div class="l">${l}</div></div>`).join("");
   const q=$("#qcnt");q.hidden=!k.awaiting;q.textContent=k.awaiting;
-  pill("#p-llm",S.llm.online===null?"":S.llm.online?"g":"w",S.llm.online===null?"Claude: checking…":S.llm.online?"Claude · "+S.llm.model:"Claude offline · templates");
+  const r=$("#rcnt");r.hidden=!k.ready;r.textContent=k.ready;
+  const ai=S.llm;
+  pill("#p-llm",ai.online?"g":"w",ai.online?`${ai.label} · ${ai.model}`:`${ai.label} offline · templates`);
   pill("#p-px",S.pexels?"g":"",S.pexels?"Pexels stock photos":"Procedural visuals");
   pill("#p-sch",S.scheduler.enabled?"g":"",S.scheduler.enabled?`Every ${S.scheduler.every_hours}h`+(S.scheduler.next_run?` · next ${new Date(S.scheduler.next_run*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}`:""):"Scheduler off");
   pill("#p-mode",S.config.upload.auto_publish?"w":"g",S.config.upload.auto_publish?"Auto-publish ON":"Approval required");
@@ -294,7 +300,7 @@ function pill(sel,c,txt){const p=$(sel);p.querySelector(".dot").className="dot "
 
 async function loadRunPicker(){
   const rs=await api("/api/runs");const sel=$("#runpick");const cur=run?.id;
-  sel.innerHTML=rs.length?rs.map(r=>`<option value="${r.id}" ${r.id===cur?"selected":""}>Run #${r.id} · ${esc(r.topic||r.status.replace("_"," "))} · ${new Date(r.started*1000).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}</option>`).join(""):`<option>No runs yet — click ▶ Run pipeline</option>`;
+  sel.innerHTML=rs.length?rs.map(r=>`<option value="${r.id}" ${r.id===cur?"selected":""}>Run #${r.id} · ${esc(r.topic||r.status.replaceAll("_"," "))} · ${new Date(r.started*1000).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}</option>`).join(""):`<option>No runs yet — click ▶ Run pipeline</option>`;
 }
 $("#runpick").onchange=async e=>{const id=+e.target.value;const latest=S?.latest_run?.id;follow=id===latest;setRun(await api("/api/runs/"+id));};
 
@@ -311,7 +317,7 @@ function renderAll(){renderRunbar();renderBoard();(S?.stages||Object.keys(META))
 
 function renderRunbar(){
   if(!run){$("#runstatus").textContent="no runs";return;}
-  const b=$("#runstatus");b.className="badge "+run.status;b.textContent=run.status.replace("_"," ");
+  const b=$("#runstatus");b.className="badge "+run.status;b.textContent=run.status.replaceAll("_"," ");
   $("#runmeta").textContent=`${run.trigger} · started ${ago(run.started)}${run.error?" · "+run.error:""}`;
   $("#runelapsed").textContent=run.status==="running"?"elapsed "+dur(run.started):run.finished?"took "+dur(run.started,run.finished):"";
 }
@@ -336,7 +342,7 @@ function renderBoard(){
 /* ---------- per-stage cards ---------- */
 function bars(obj){return Object.entries(obj).map(([k,v])=>`<div class="bar"><span>${esc(k.replace(/_/g," "))}</span><div class="tr"><div class="fl" style="width:${v}%;background:${v>=75?"var(--good)":v>=55?"var(--blue)":"var(--warn)"}"></div></div><span class="num">${v}</span></div>`).join("")}
 const R={
-  trends:o=>`<div class="cols2"><div><h3>Chosen topics</h3>${o.topics.map((t,i)=>`<div class="scene"><div class="n">${i+1}</div><div><b>${esc(t.topic)}</b> <span class="tag">${esc(t.category)}</span><div>${esc(t.angle)}</div><div class="muted" style="font-size:12px">trend ${t.trend_strength} · niche fit ${t.niche_fit} · ${esc(t.why_now)}</div></div></div>`).join("")}</div>
+  trends:o=>`<div class="cols2"><div><h3>Chosen topics</h3>${o.topics.map((t,i)=>`<div class="scene"><div class="n">${i+1}</div><div><b>${esc(t.topic)}</b> <span class="tag">${esc(t.category)}</span><div>${esc(t.angle)}</div><div class="muted" style="font-size:12px">trend ${t.trend_strength} · niche fit ${t.niche_fit} · ${esc(t.why_now)}${t.research?`<div style="margin-top:4px">🔎 ${(t.research.sources||[]).map(s=>`<a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a>`).join(" · ")||"No sources found"} · ${(t.research.facts||[]).length} facts</div>`:""}</div></div></div>`).join("")}</div>
     <div><h3>Top live signals (${o.raw_count} total · picked by ${esc(o.source)})</h3><table>${(o.top_signals||[]).map(s=>`<tr><td><span class="tag">${esc(s.source)}</span></td><td>${esc(s.title)}</td><td class="muted">${s.score}</td></tr>`).join("")}</table></div></div>`,
   script:o=>{const s=o.winner;return `<dl class="kv"><dt>Winning topic</dt><dd><b>${esc(o.topic.topic)}</b></dd><dt>Hook style</dt><dd><span class="tag">${esc(s.hook_style)}</span></dd><dt>Drafts written</dt><dd>${o.drafts}</dd></dl>
     <div class="scene"><div class="n">0</div><div><b>HOOK · ${esc(s.hook_on_screen)}</b><div>${esc(s.hook)}</div></div></div>
@@ -402,7 +408,7 @@ function connect(){
         else s.finished=m.ts;
         if(m.output)s.output=m.output; renderAll();} }
     else if(m.kind==="run"){ if(!run||m.run_id!==run.id){follow=true;run=null;} refresh();
-      if(m.status==="awaiting_approval")toast("🎬 New reel ready for approval"); if(m.status==="published")toast("🎉 Published to Instagram"); }
+      if(m.status==="awaiting_approval")toast("🎬 New reel ready for approval"); if(m.status==="ready_for_upload")toast("✅ Approved — ready for upload"); if(m.status==="published")toast("🎉 Published to Instagram"); }
   };
   es.onerror=()=>{es.close();setTimeout(connect,3000)};
 }
@@ -411,19 +417,39 @@ function connect(){
 $("#runbtn").onclick=async()=>{const sw=window.open("/studio","reelforge-studio");try{const r=await api("/api/run",{method:"POST"});if(sw)sw.focus();toast("Run #"+r.run_id+" started");follow=true;run=null;show("overview");refresh()}catch(e){toast(e.message)}};
 
 async function loadQueue(){
-  const rows=await api("/api/reels?status=awaiting_approval");const failed=await api("/api/reels?status=failed");
-  const all=[...rows,...failed];
-  $("#queue").innerHTML=all.length?all.map(r=>`<div class="card qcard"><video src="/api/media/${r.id}/video" controls playsinline poster="/api/media/${r.id}/thumb"></video>
-    <div><div class="row"><b style="font-size:16px">${esc(r.title)}</b><span class="status"><span class="dot ${STATUSDOT[r.status]}"></span>${r.status.replace("_"," ")}</span></div>
+  const rows=await api("/api/reels?status=awaiting_approval");
+  $("#queue").innerHTML=rows.length?rows.map(r=>`<div class="card qcard"><video src="/api/media/${r.id}/video" controls playsinline poster="/api/media/${r.id}/thumb"></video>
+    <div><div class="row"><b style="font-size:16px">${esc(r.title)}</b><span class="status"><span class="dot ${STATUSDOT[r.status]}"></span>${r.status.replaceAll("_"," ")}</span></div>
     <div class="muted" style="margin:4px 0 8px">Critic ${r.critic_score}/100 · predicted ${esc(r.predicted_views)} · ${r.duration}s · ${ago(r.created)}</div>
     <label>Caption</label><textarea id="cap-${r.id}">${esc(r.caption)}</textarea>
     <label>Hashtags</label><input id="tag-${r.id}" value="${esc(r.hashtags)}">
-    <div class="row" style="margin-top:12px"><button class="btn good" onclick="approve(${r.id})">${r.status==="failed"?"Retry upload":"Approve & publish"}</button><button class="btn bad" onclick="rejectReel(${r.id})">Reject</button>
-    <a class="btn sm" href="/api/media/${r.id}/video" download>Download MP4</a></div></div></div>`).join(""):`<div class="card empty">No reels waiting. Run the pipeline to make one.</div>`;
+    <div class="row" style="margin-top:12px"><button class="btn good" onclick="approve(${r.id})">Approve</button><button class="btn bad" onclick="rejectReel(${r.id})">Reject</button>
+    <a class="btn sm" href="/api/media/${r.id}/video" download>Download MP4</a></div></div></div>`).join(""):`<div class="card empty">No reels waiting for approval. Run the pipeline to make one.</div>`;
 }
-async function approve(id){if(!confirm("Publish this reel to Instagram now? A browser window will open and post it."))return;
-  await api(`/api/reels/${id}/approve`,{method:"POST",body:JSON.stringify({caption:$("#cap-"+id).value,hashtags:$("#tag-"+id).value})});toast("Uploading… watch the browser window");show("overview");refresh();}
-async function rejectReel(id){await api(`/api/reels/${id}/reject`,{method:"POST"});loadQueue();refresh();}
+async function loadReady(){
+  const rows=await api("/api/reels?status=ready_for_upload");
+  const failed=await api("/api/reels?status=failed");
+  const all=[...rows,...failed];
+  $("#ready").innerHTML=all.length?all.map(r=>`<div class="card qcard"><video src="/api/media/${r.id}/video" controls playsinline poster="/api/media/${r.id}/thumb"></video>
+    <div><div class="row"><b style="font-size:16px">${esc(r.title)}</b><span class="status"><span class="dot ${STATUSDOT[r.status]}"></span>${r.status.replaceAll("_"," ")}</span></div>
+    <div class="muted" style="margin:4px 0 8px">Critic ${r.critic_score}/100 · predicted ${esc(r.predicted_views)} · ${r.duration}s · ${ago(r.created)}</div>
+    <label>Caption</label><textarea id="ready-cap-${r.id}">${esc(r.caption)}</textarea>
+    <label>Hashtags</label><input id="ready-tag-${r.id}" value="${esc(r.hashtags)}">
+    ${r.status==="failed"?'<div class="muted" style="margin-top:8px;color:var(--bad)">Previous upload failed. Check the run logs, then retry.</div>':""}
+    <div class="row" style="margin-top:12px"><button class="btn good" onclick="publishReel(${r.id})">${r.status==="failed"?"Retry upload":"Publish now"}</button><button class="btn bad" onclick="rejectReel(${r.id})">Remove</button>
+    <a class="btn sm" href="/api/media/${r.id}/video" download>Download MP4</a></div></div></div>`).join(""):`<div class="card empty">No reels ready. Approve one in the Approval queue.</div>`;
+}
+async function approve(id){
+  if(!confirm("Approve this reel and move it to Ready for Upload? It will not be published yet."))return;
+  await api(`/api/reels/${id}/approve`,{method:"POST",body:JSON.stringify({caption:$("#cap-"+id).value,hashtags:$("#tag-"+id).value})});
+  toast("Approved — moved to Ready for Upload");loadQueue();refresh();
+}
+async function publishReel(id){
+  if(!confirm("Publish this reel to Instagram now? A browser window will open and post it."))return;
+  await api(`/api/reels/${id}/publish`,{method:"POST",body:JSON.stringify({caption:$("#ready-cap-"+id).value,hashtags:$("#ready-tag-"+id).value})});
+  toast("Uploading… watch the browser window");show("overview");refresh();
+}
+async function rejectReel(id){await api(`/api/reels/${id}/reject`,{method:"POST"});loadQueue();loadReady();refresh();}
 
 function barChart(el,data,key,color,label){
   const W=600,H=220,P={l:44,r:10,t:12,b:26};const vals=data.map(d=>d[key]??0);const max=Math.max(1,...vals)*1.1;
@@ -449,7 +475,7 @@ async function loadLibrary(){
   $("#libtable").innerHTML=`<tr><th></th><th>Reel</th><th>Status</th><th>Score</th><th>Views</th><th>Likes</th><th>Comments</th><th>Shares</th><th>Saves</th><th></th></tr>`+rows.map(r=>`<tr>
     <td><img src="/api/media/${r.id}/thumb" style="width:36px;height:64px;object-fit:cover;border-radius:6px" onerror="this.style.display='none'"></td>
     <td><b>${esc(r.title)}</b><div class="muted" style="font-size:12px">${esc(r.hook_style)} · ${ago(r.created)}</div></td>
-    <td><span class="status"><span class="dot ${STATUSDOT[r.status]||""}"></span>${esc(r.status.replace("_"," "))}</span></td><td>${r.critic_score??"–"}</td>
+    <td><span class="status"><span class="dot ${STATUSDOT[r.status]||""}"></span>${esc(r.status.replaceAll("_"," "))}</span></td><td>${r.critic_score??"–"}</td>
     ${["views","likes","comments","shares","saves"].map(k=>`<td><input class="mini" id="m-${k}-${r.id}" value="${r[k]??""}" inputmode="numeric"></td>`).join("")}
     <td><button class="btn sm" onclick="saveMetrics(${r.id})">Save</button></td></tr>`).join("");
 }
@@ -460,25 +486,74 @@ async function loadTrends(){const t=await api("/api/trends");
 
 async function loadRuns(){const rs=await api("/api/runs");
   $("#runtable").innerHTML=`<tr><th>#</th><th>Started</th><th>Trigger</th><th>Topic</th><th>Score</th><th>Status</th><th>Duration</th><th></th></tr>`+rs.map(r=>`<tr><td>${r.id}</td><td>${new Date(r.started*1000).toLocaleString()}</td><td>${esc(r.trigger)}</td><td>${esc(r.topic||"–")}</td><td>${r.critic_score??"–"}</td>
-   <td><span class="status"><span class="dot ${STATUSDOT[r.status]||""}"></span>${esc(r.status.replace("_"," "))}</span>${r.error?`<div class="muted" style="font-size:11px;max-width:320px">${esc(r.error)}</div>`:""}</td><td>${dur(r.started,r.finished)}</td><td><button class="btn sm" onclick="openRun(${r.id})">Inspect</button></td></tr>`).join("");}
+   <td><span class="status"><span class="dot ${STATUSDOT[r.status]||""}"></span>${esc(r.status.replaceAll("_"," "))}</span>${r.error?`<div class="muted" style="font-size:11px;max-width:320px">${esc(r.error)}</div>`:""}</td><td>${dur(r.started,r.finished)}</td><td><button class="btn sm" onclick="openRun(${r.id})">Inspect</button></td></tr>`).join("");}
 async function openRun(id){const r=await api("/api/runs/"+id);follow=id===S?.latest_run?.id;run=null;show("overview");setRun(r);loadRunPicker();}
 
 /* ---------- settings ---------- */
+const VOICES=[
+ ["en-US-AvaNeural","Ava · US English (female, natural)"],
+ ["en-US-AndrewMultilingualNeural","Andrew · US English (male, multilingual)"],
+ ["en-US-EmmaNeural","Emma · US English (female)"],
+ ["en-IN-NeerjaNeural","Neerja · Indian English (female)"],
+ ["en-IN-PrabhatNeural","Prabhat · Indian English (male)"],
+ ["hi-IN-SwaraNeural","Swara · Hindi (female)"],
+ ["hi-IN-MadhurNeural","Madhur · Hindi (male)"],
+];
 const FIELDS=[
  ["Channel",[["channel.niche","Niche"],["channel.audience","Audience"],["channel.tone","Tone"],["channel.language","Language"]]],
- ["Trends & script",[["trends.geo","Google Trends region (e.g. IN, US)"],["trends.topics_per_run","Topics competing per run","n"],["script.target_seconds","Target reel length (s)","n"],["script.max_revisions","Max critic revisions","n"],["critic.min_score","Minimum critic score to render","n"]]],
- ["Video",[["video.fps","Frame rate","n"],["video.voice","Voice (edge-tts name)"],["video.voice_rate","Voice speed (e.g. +8%)"],["video.theme","Theme",["auto","neon","sunset","ocean","forest","mono"]],["video.music_volume","Music volume (0-1)","n"]]],
+ ["Trends & script",[["trends.geo","Google Trends region (e.g. IN, US)"],["trends.ollama_web","Ollama web search for trends","b"],["trends.topics_per_run","Topics competing per run","n"],["script.target_seconds","Target reel length (s)","n"],["script.min_scenes","Minimum scenes","n"],["script.max_scenes","Maximum scenes","n"],["script.max_revisions","Max critic revisions","n"],["critic.min_score","Minimum critic score to render","n"]]],
+ ["Video",[["video.fps","Frame rate","n"],["video.voice","Voice (type to filter)","voice"],["video.voice_rate","Voice speed (e.g. +0%)"],["video.voice_pitch","Voice pitch (e.g. +0Hz)"],["video.caption_mode","Captions",[["phrase","Phrase cards (recommended)"],["karaoke","Word-by-word karaoke"],["off","Off"]]],["video.theme","Theme",["auto","neon","sunset","ocean","forest","mono"]],["video.music_volume","Music volume (0-1)","n"]]],
+ ["Scenes & rendering",[["video.width","Width","n"],["video.height","Height","n"],["video.crf","Quality CRF (lower = better/larger)","n"],["video.transition_seconds","Crossfade seconds","n"],["video.caption_words","Words per phrase caption","n"],["video.use_stock_video","Use Pexels video clips","b"],["video.generated_visuals","Generated diagrams/cards","b"],["video.robot_host","Show robot host","b"],["video.show_titles","Show scene titles","b"],["video.show_emoji","Show emoji","b"],["video.show_progress_bar","Show progress bar","b"]]],
  ["Publishing & schedule",[["upload.auto_publish","Auto-publish without approval","b"],["upload.headless","Hide browser while uploading","b"],["scheduler.enabled","Scheduler enabled","b"],["scheduler.every_hours","Run every N hours","n"],["scheduler.max_reels_per_day","Max reels per day","n"]]],
- ["Model",[["llm.model","Claude model"],["llm.effort","Effort",["low","medium","high","xhigh"]]]],
+ ["Research",[["research.enabled","Browser research (no LLM key needed)","b"],["research.ollama_web","Use Ollama web search for research","b"],["research.max_sources_per_topic","Sources per topic","n"],["research.headless","Hide research browser","b"]]],
+ ["Model",[["llm.provider","AI provider",["auto","ollama","gemini","anthropic"]],["llm.routing.script","Draft writer",["auto","ollama","gemini","anthropic"]],["llm.routing.critic","Critic / judge",["auto","ollama","gemini","anthropic"]],["llm.contest.enabled","Enable two-model script contest","b"],["llm.contest.judge","Contest judge",["auto","gemini","ollama","anthropic"]],["llm.ollama.enabled","Enable Ollama local fallback","b"],["llm.ollama.model","Ollama model","model"],["llm.ollama.host","Ollama URL"],["llm.gemini_model","Gemini model","model"],["llm.model","Claude model","model"],["llm.effort","Claude effort",["low","medium","high","xhigh"]]]],
 ];
 const get=(o,p)=>p.split(".").reduce((a,k)=>a?.[k],o);
 async function loadSettings(){const c=await api("/api/config");
   $("#settings").innerHTML=FIELDS.map(([g,fs])=>`<div class="card"><h3>${g}</h3>${fs.map(([p,l,t])=>{const v=get(c,p);
     if(t==="b")return `<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-p="${p}" data-t="b" ${v?"checked":""} style="width:auto">${l}</label>`;
-    if(Array.isArray(t))return `<label>${l}</label><select data-p="${p}">${t.map(o=>`<option ${o===v?"selected":""}>${o}</option>`).join("")}</select>`;
-    return `<label>${l}</label><input data-p="${p}" data-t="${t||""}" value="${esc(v)}">`}).join("")}</div>`).join("");}
-$("#savecfg").onclick=async()=>{const patch={};$$("#settings [data-p]").forEach(el=>{const [a,b]=el.dataset.p.split(".");patch[a]=patch[a]||{};
-  patch[a][b]=el.dataset.t==="b"?el.checked:el.dataset.t==="n"?Number(el.value):el.value});
+    if(t==="voice")return `<label>${l}</label><input id="voice-filter" placeholder="Type to filter voices" oninput="filterVoice(this.value)" style="margin-bottom:6px"><select data-p="${p}" id="voice-select">${VOICES.map(([ov,ol])=>`<option value="${esc(ov)}" ${ov===v?"selected":""}>${esc(ol)}</option>`).join("")}</select>`;
+    if(t==="model")return `<label>${l}</label><select data-p="${p}"><option value="${esc(v)}">${esc(v)} · loading models…</option></select>`;
+    if(Array.isArray(t))return `<label>${l}</label><select data-p="${p}">${t.map(o=>{const [ov,ol]=Array.isArray(o)?o:[o,o];return `<option value="${esc(ov)}" ${ov===v?"selected":""}>${esc(ol)}</option>`}).join("")}</select>`;
+    return `<label>${l}</label><input data-p="${p}" data-t="${t||""}" value="${esc(v)}">`}).join("")}</div>`).join("");
+  loadModelOptions("gemini","llm.gemini_model");
+  loadModelOptions("anthropic","llm.model");
+  loadModelOptions("ollama","llm.ollama.model");
+}
+function filterVoice(q){
+  const sel=$("#voice-select");if(!sel)return;
+  const cur=sel.value;
+  let opts=VOICES.filter(([v,l])=>`${v} ${l}`.toLowerCase().includes(q.toLowerCase()));
+  if(!opts.length)opts=VOICES.slice();
+  if(!opts.some(([v])=>v===cur))opts.unshift([cur,cur]);
+  sel.innerHTML=opts.map(([v,l])=>`<option value="${esc(v)}" ${v===cur?"selected":""}>${esc(l)}</option>`).join("");
+}
+async function loadModelOptions(provider,path){
+  const sel=$(`#settings [data-p="${path}"]`);
+  if(!sel)return;
+  const current=sel.value;
+  const note=document.createElement("div");
+  note.className="muted model-note";note.style.cssText="font-size:12px;margin:4px 0 8px";
+  sel.after(note);
+  try{
+    const r=await api(`/api/models?provider=${provider}`);
+    if(r.error){
+      sel.innerHTML=`<option value="${esc(current)}">${esc(current)} (current)</option>`;
+      note.textContent=`Model list unavailable: ${r.error}`;
+      return;
+    }
+    const models=r.models||[];
+    if(current&&!models.some(m=>m.id===current))models.unshift({id:current,label:`${current} (current)`});
+    sel.innerHTML=models.length?models.map(m=>`<option value="${esc(m.id)}">${esc(m.label)}</option>`).join(""):"<option value=\"\">No models available</option>";
+    if(current)sel.value=current;
+    note.textContent=`${models.length} models available from ${r.provider}`;
+  }catch(e){
+    sel.innerHTML=`<option value="${esc(current)}">${esc(current)} (current)</option>`;
+    note.textContent=`Model list unavailable: ${e.message}`;
+  }
+}
+const setPath=(o,p,v)=>{const ks=p.split(".");let x=o;for(let i=0;i<ks.length-1;i++){x[ks[i]]=x[ks[i]]||{};x=x[ks[i]];}x[ks[ks.length-1]]=v;};
+$("#savecfg").onclick=async()=>{const patch={};$$("#settings [data-p]").forEach(el=>setPath(patch,el.dataset.p,el.dataset.t==="b"?el.checked:el.dataset.t==="n"?Number(el.value):el.value));
   if(patch.upload.auto_publish&&!confirm("Auto-publish posts reels to Instagram with no human review. Turn it on?"))patch.upload.auto_publish=false;
   await api("/api/config",{method:"POST",body:JSON.stringify(patch)});toast("Settings saved");refresh();};
 $("#loginbtn").onclick=async()=>{await api("/api/login-browser",{method:"POST"});toast("Log in to Instagram in the window that opened");};

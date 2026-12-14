@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import logging
 import math
 import random
 import re
@@ -25,6 +27,7 @@ from .. import config
 from .script import full_narration
 
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+logging.getLogger("imageio_ffmpeg").setLevel(logging.ERROR)
 
 THEMES = {
     "neon":   [(124, 58, 237), (236, 72, 153), (14, 165, 233)],
@@ -72,13 +75,16 @@ def _norm(w: str) -> str:
     return re.sub(r"[^\w]", "", w.lower())
 
 
-async def _edge_tts(text: str, voice: str, rate: str, mp3: Path) -> list[dict]:
+async def _edge_tts(text: str, voice: str, rate: str, pitch: str, mp3: Path) -> list[dict]:
     import edge_tts
 
     try:
-        com = edge_tts.Communicate(text, voice, rate=rate, boundary="WordBoundary")
+        com = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, boundary="WordBoundary")
     except TypeError:  # older edge-tts versions
-        com = edge_tts.Communicate(text, voice, rate=rate)
+        try:
+            com = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+        except TypeError:
+            com = edge_tts.Communicate(text, voice, rate=rate)
     marks = []
     with open(mp3, "wb") as f:
         async for chunk in com.stream():
@@ -109,7 +115,8 @@ def synthesize(ctx, text: str, workdir: Path) -> tuple[Path, float, list[dict]]:
     mp3, wav = workdir / "voice.mp3", workdir / "voice.wav"
     marks: list[dict] = []
     try:
-        marks = asyncio.run(_edge_tts(text, vcfg["voice"], vcfg.get("voice_rate", "+0%"), mp3))
+        marks = asyncio.run(_edge_tts(text, vcfg["voice"], vcfg.get("voice_rate", "+0%"),
+                                      vcfg.get("voice_pitch", "+0Hz"), mp3))
         subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(mp3), "-ar", "48000", "-ac", "2", str(wav)],
                        check=True)
         ctx.log(f"Neural voice: {vcfg['voice']} ({len(marks)} word timings)")
@@ -180,6 +187,38 @@ def fetch_pexels(keyword: str, cache: Path) -> Image.Image | None:
         return None
 
 
+def fetch_pexels_video(keyword: str, cache: Path, W: int, H: int) -> tuple[Path, dict] | None:
+    """Download a portrait stock clip for a scene; returns (path, attribution)."""
+    key = config.env("PEXELS_API_KEY")
+    if not key:
+        return None
+    fname = cache / (hashlib.md5(("video:" + keyword).encode()).hexdigest() + ".mp4")
+    meta = {"keyword": keyword, "source": "pexels"}
+    if fname.exists():
+        return fname, meta
+    try:
+        r = requests.get("https://api.pexels.com/videos/search",
+                         params={"query": keyword, "orientation": "portrait", "per_page": 5},
+                         headers={"Authorization": key}, timeout=15)
+        r.raise_for_status()
+        videos = r.json().get("videos", [])
+        for video in videos:
+            files = [f for f in video.get("video_files", []) if f.get("link")]
+            if not files:
+                continue
+            files.sort(key=lambda f: abs((f.get("height") or H) - H))
+            chosen = files[0]
+            data = requests.get(chosen["link"], timeout=60)
+            data.raise_for_status()
+            fname.write_bytes(data.content)
+            meta.update({"pexels_url": video.get("url", ""),
+                         "author": (video.get("user") or {}).get("name", "")})
+            return fname, meta
+    except Exception:
+        return None
+    return None
+
+
 class PhotoBG:
     """Ken-Burns zoom + pan over a still photo."""
 
@@ -200,6 +239,60 @@ class PhotoBG:
         x0 = mx + self.dx * mx * (p - 0.5)
         y0 = my + self.dy * my * (p - 0.5)
         return self.img.resize((self.W, self.H), Image.BILINEAR, box=(x0, y0, x0 + cw, y0 + ch))
+
+
+class VideoBG:
+    """Stream a stock video clip as a scene background, looped to the scene length."""
+
+    def __init__(self, path: Path, W: int, H: int, fps: int, scene_duration: float):
+        self.path, self.W, self.H, self.FPS = path, W, H, fps
+        self.scene_duration = max(scene_duration, 0.1)
+        self.reader = None
+        self.meta = None
+        self.idx = -1
+        self.last = None
+
+    def _open(self):
+        if self.reader is not None:
+            try:
+                self.reader.close()
+            except Exception:
+                pass
+        self.reader = imageio_ffmpeg.read_frames(
+            str(self.path), pix_fmt="rgb24",
+            output_params=["-vf", f"scale={self.W}:{self.H}:force_original_aspect_ratio=increase,"
+                                  f"crop={self.W}:{self.H}", "-r", str(self.FPS)])
+        self.meta = next(self.reader)
+        self.idx = -1
+        self.last = None
+
+    def frame(self, p: float) -> Image.Image:
+        if self.reader is None:
+            self._open()
+        duration = float(self.meta.get("duration") or 0)
+        total = max(1, int(duration * self.FPS))
+        target = total - 1 if p >= 1 else int(p * self.scene_duration * self.FPS) % total
+        if target < self.idx:
+            self._open()
+        while self.idx < target:
+            try:
+                data = next(self.reader)
+            except StopIteration:
+                self._open()
+                continue
+            size = self.meta.get("size") or (self.W, self.H)
+            img = Image.frombytes("RGB", (size[0], size[1]), data)
+            self.last = img.resize((self.W, self.H), Image.BILINEAR) if img.size != (self.W, self.H) else img
+            self.idx += 1
+        return self.last or Image.new("RGB", (self.W, self.H), (20, 20, 30))
+
+    def close(self):
+        if self.reader is not None:
+            try:
+                self.reader.close()
+            except Exception:
+                pass
+            self.reader = None
 
 
 class GradientBG:
@@ -396,11 +489,219 @@ MOTION_PRESETS = [
 ]
 
 
+# ---------------------------------------------------------------- generated diagrams / charts
+
+def _visual_words(text: str) -> list[str]:
+    stop = {
+        "the", "and", "for", "with", "from", "how", "why", "what", "does", "your", "this", "that",
+        "into", "about", "under", "over", "are", "was", "were", "has", "have", "had", "its", "their",
+        "our", "can", "could", "would", "should", "than", "then", "when", "where", "which", "while",
+        "because", "between", "after", "before", "during", "each", "other", "some", "such", "only",
+        "that", "these", "those", "there", "their", "been", "being", "also", "very", "more", "most",
+    }
+    return [w for w in re.findall(r"[A-Za-z][A-Za-z0-9'-]+", text) if w.lower() not in stop]
+
+
+def _wrap_lines(text: str, f: ImageFont.FreeTypeFont, max_w: int, max_lines: int = 3) -> list[str]:
+    lines, cur = [], ""
+    for word in text.split():
+        test = (cur + " " + word).strip()
+        if not cur or f.getlength(test) <= max_w:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] = lines[-1].rstrip(".,") + "…"
+    return lines
+
+
+def _fit_font(text: str, max_w: int, start: int = 110, minimum: int = 48) -> ImageFont.FreeTypeFont:
+    size = start
+    while size > minimum:
+        f = font(size, True)
+        if f.getlength(text) <= max_w:
+            return f
+        size -= 4
+    return font(minimum, True)
+
+
+def _center_lines(draw, lines: list[str], cx: int, y: int, f, fill, spacing: float = 1.15) -> None:
+    for line in lines:
+        draw.text((cx, y), line, font=f, fill=fill, anchor="ma")
+        y += int(f.size * spacing)
+
+
+def draw_phrase_caption(img: Image.Image, text: str, alpha: float) -> None:
+    """A clean phrase-level caption: no word-by-word highlighting."""
+    if not text or alpha <= 0:
+        return
+    W, H = img.size
+    f = font(56, True)
+    lines = _wrap_lines(text, f, W - 170, max_lines=3)
+    line_h = int(f.size * 1.18)
+    box_h = len(lines) * line_h + 36
+    x0, y0, x1, y1 = 60, int(H * 0.73), W - 60, int(H * 0.73) + box_h
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    d.rounded_rectangle((x0, y0, x1, y1), radius=24, fill=(5, 8, 15, int(185 * alpha)),
+                        outline=(255, 255, 255, int(35 * alpha)), width=2)
+    d.rounded_rectangle((x0 + 18, y0 + 18, x0 + 24, y1 - 18), radius=3,
+                        fill=ACCENT + (int(230 * alpha),))
+    _center_lines(d, lines, W // 2, y0 + 18, f, (255, 255, 255, int(255 * alpha)))
+    img.alpha_composite(layer)
+
+
+def _arrow(draw, x1: int, y1: int, x2: int, y2: int, color, width: int = 6) -> None:
+    draw.line((x1, y1, x2, y2), fill=color, width=width)
+    angle = math.atan2(y2 - y1, x2 - x1)
+    size = 18
+    p2 = (x2 - size * math.cos(angle - 0.55), y2 - size * math.sin(angle - 0.55))
+    p3 = (x2 - size * math.cos(angle + 0.55), y2 - size * math.sin(angle + 0.55))
+    draw.polygon([(x2, y2), p2, p3], fill=color)
+
+
+def _extract_number(text: str) -> tuple[str, str] | None:
+    m = re.search(
+        r"(?<![\w.])(\d+(?:\.\d+)?)\s*(%|×|μs/day|μs|ms|ns|km/h|km|kg|cm|mm|meters?|metres?|"
+        r"years?|days?|hours?|minutes?|seconds?|°C|m|s)?(?![A-Za-z])", text, re.I)
+    if not m:
+        return None
+    return m.group(1), m.group(2) or ""
+
+
+def draw_robot(img: Image.Image, x: int, y: int, scale: float, accent) -> None:
+    """Small flat robot host drawn with Pillow (no external assets)."""
+    d = ImageDraw.Draw(img)
+    s = scale
+    line = (20, 28, 48, 255)
+    d.line((x + 50 * s, y, x + 50 * s, y - 20 * s), fill=accent + (255,), width=max(2, int(5 * s)))
+    d.ellipse((x + 42 * s, y - 30 * s, x + 58 * s, y - 14 * s), fill=accent + (255,))
+    d.rounded_rectangle((x, y, x + 100 * s, y + 78 * s), radius=int(20 * s),
+                        fill=(22, 31, 51, 245), outline=accent + (240,), width=max(2, int(4 * s)))
+    d.ellipse((x + 20 * s, y + 22 * s, x + 34 * s, y + 36 * s), fill=(255, 255, 255, 255))
+    d.ellipse((x + 66 * s, y + 22 * s, x + 80 * s, y + 36 * s), fill=(255, 255, 255, 255))
+    d.ellipse((x + 25 * s, y + 27 * s, x + 31 * s, y + 33 * s), fill=line)
+    d.ellipse((x + 71 * s, y + 27 * s, x + 77 * s, y + 33 * s), fill=line)
+    d.arc((x + 32 * s, y + 40 * s, x + 68 * s, y + 64 * s), 10, 170, fill=accent + (255,),
+          width=max(2, int(4 * s)))
+    d.rounded_rectangle((x + 18 * s, y + 84 * s, x + 82 * s, y + 138 * s), radius=int(14 * s),
+                        fill=(22, 31, 51, 245), outline=accent + (220,), width=max(2, int(3 * s)))
+    d.line((x + 18 * s, y + 98 * s, x - 8 * s, y + 116 * s), fill=accent + (230,), width=max(2, int(6 * s)))
+    d.line((x + 82 * s, y + 98 * s, x + 108 * s, y + 86 * s), fill=accent + (230,), width=max(2, int(6 * s)))
+
+
+def make_visual(topic: str, fact: str, W: int, H: int, robot: bool = True) -> dict:
+    """Create a transparent diagram/chart overlay for one scene."""
+    number = _extract_number(fact)
+    low = fact.lower()
+    if number:
+        kind = "number"
+    elif any(marker in low for marker in (
+            "because", "cause", "causes", "allow", "allows", "use", "used", "uses", "using",
+            "convert", "converts", "mean", "means", "lead to", "leads to", "result in",
+            "results in", "turn", "turns")):
+        kind = "process"
+    else:
+        kind = "concept"
+
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(overlay)
+    x0, y0, x1, y1 = 60, int(H * 0.36), W - 60, int(H * 0.60)
+    cx = (x0 + x1) // 2
+    panel_h = y1 - y0
+    d.rounded_rectangle((x0, y0, x1, y1), radius=32, fill=(7, 11, 22, 215),
+                        outline=ACCENT + (190,), width=3)
+
+    if kind == "number":
+        value, unit = number
+        d.text((x0 + 30, y0 + 24), "KEY NUMBER", font=font(26, True), fill=ACCENT)
+        big = _fit_font(f"{value}{unit}", x1 - x0 - 100, start=112)
+        d.text((cx, y0 + 115), f"{value}{unit}", font=big, fill=(255, 255, 255), anchor="mm")
+        label_font = font(34, False)
+        lines = _wrap_lines(fact, label_font, x1 - x0 - 110, max_lines=3)
+        _center_lines(d, lines, cx, y0 + 205, label_font, (220, 226, 238))
+        label = f"number · {value}{unit}"
+
+    elif kind == "process":
+        words = [w.upper() for w in _visual_words(fact)[:3]]
+        while len(words) < 3:
+            words.append(["INPUT", "PROCESS", "RESULT"][len(words)])
+        node_h, gap = 92, 28
+        total = 3 * node_h + 2 * gap
+        start_y = y0 + (panel_h - total) // 2
+        nx0, nx1 = x0 + 70, x1 - 70
+        for i, label_text in enumerate(words):
+            ny = start_y + i * (node_h + gap)
+            d.rounded_rectangle((nx0, ny, nx1, ny + node_h), radius=22,
+                                fill=(22, 31, 51, 245), outline=(100, 130, 180, 220), width=2)
+            f = font(32, True)
+            lines = _wrap_lines(label_text, f, nx1 - nx0 - 40, max_lines=2)
+            _center_lines(d, lines, cx, ny + 18, f, (255, 255, 255))
+            if i < 2:
+                _arrow(d, cx, ny + node_h, cx, ny + node_h + gap, ACCENT, width=6)
+        label = "flow diagram"
+
+    else:
+        topic_words = _visual_words(topic)
+        center_text = " ".join(topic_words[:2]).upper() or "KEY IDEA"
+        satellites = [w.upper() for w in _visual_words(fact)[:3]]
+        while len(satellites) < 3:
+            satellites.append("DETAIL")
+        cy = (y0 + y1) // 2
+        central = (cx - 180, cy - 65, cx + 180, cy + 65)
+        positions = [
+            (x0 + 35, y0 + 35, x0 + 295, y0 + 135),
+            (x1 - 295, y0 + 35, x1 - 35, y0 + 135),
+            (cx - 140, y1 - 120, cx + 140, y1 - 20),
+        ]
+        for box in positions:
+            sx, sy = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
+            d.line((cx, cy, sx, sy), fill=(120, 150, 200, 180), width=5)
+        d.rounded_rectangle(central, radius=28, fill=(35, 46, 75, 250), outline=ACCENT + (230,), width=3)
+        f = _fit_font(center_text, 320, start=44, minimum=28)
+        _center_lines(d, _wrap_lines(center_text, f, 320, 2), cx, cy - 28, f, (255, 255, 255))
+        sf = font(27, True)
+        for box, text in zip(positions, satellites):
+            d.rounded_rectangle(box, radius=20, fill=(20, 29, 48, 245),
+                                outline=(110, 140, 190, 220), width=2)
+            lines = _wrap_lines(text, sf, box[2] - box[0] - 24, max_lines=2)
+            _center_lines(d, lines, (box[0] + box[2]) // 2, box[1] + 18, sf, (230, 235, 248))
+        label = "concept diagram"
+
+    draw_robot(overlay, x1 - int(130 * max(0.45, min(0.8, H / 1920))),
+               y1 + 12, max(0.45, min(0.8, H / 1920)), ACCENT) if robot else None
+    return {"kind": kind, "label": label, "image": overlay}
+
+
+def build_visuals(topic: dict, script: dict, bgs: list, W: int, H: int,
+                  robot: bool = True) -> list[dict | None]:
+    """Generate diagrams only where there is no stock photo to show."""
+    if W < 480 or H < 640:
+        return [None] * len(bgs)
+    facts = [f.get("text", "") for f in (topic.get("research") or {}).get("facts", [])]
+    visuals: list[dict | None] = [None] * len(bgs)
+    for i in range(1, min(len(bgs), len(script["scenes"]) + 1)):
+        if not isinstance(bgs[i], GradientBG):
+            continue
+        scene = script["scenes"][i - 1]
+        fact = facts[i - 1] if i - 1 < len(facts) else scene.get("narration", "")
+        if fact:
+            visuals[i] = make_visual(topic["topic"], fact, W, H, robot=robot)
+    return visuals
+
+
 # ---------------------------------------------------------------- main render
 
 def render(ctx, topic: dict, script: dict, title: str) -> dict:
     vcfg = ctx.cfg["video"]
-    W, H, FPS = vcfg["width"], vcfg["height"], vcfg["fps"]
+    caption_mode = vcfg.get("caption_mode", "phrase")
+    W = max(16, int(vcfg["width"]) // 2 * 2)
+    H = max(16, int(vcfg["height"]) // 2 * 2)
+    FPS = max(1, min(60, int(vcfg["fps"])))
     workdir: Path = ctx.workdir
     narration = full_narration(script)
 
@@ -440,18 +741,34 @@ def render(ctx, topic: dict, script: dict, title: str) -> dict:
     chunk_d = choose_chunking(words, times)
     ctx.step("Design analysis", "done", f"{theme} · {font_d['chosen']} · {chunk_d['chosen']} words/caption")
     keywords = [topic["topic"]] + [s["visual_keyword"] for s in script["scenes"]] + [topic["topic"], topic["topic"]]
-    bgs, photos = [], 0
+    bgs, photos, clips, asset_credits = [], 0, 0, []
     cache = config.DATA / "cache"
-    ctx.step("Scene backgrounds", "running", "stock photos" if config.env("PEXELS_API_KEY") else "procedural")
+    use_video = vcfg.get("use_stock_video", True)
+    ctx.step("Scene backgrounds", "running",
+             "Pexels video" if use_video and config.env("PEXELS_API_KEY")
+             else "stock photos" if config.env("PEXELS_API_KEY") else "procedural")
     for i in range(len(segs)):
-        img = fetch_pexels(keywords[min(i, len(keywords) - 1)], cache)
+        keyword = keywords[min(i, len(keywords) - 1)]
+        clip = fetch_pexels_video(keyword, cache, W, H) if use_video else None
+        if clip is not None:
+            path, credit = clip
+            bgs.append(VideoBG(path, W, H, FPS, scene_t[i][1] - scene_t[i][0]))
+            clips += 1
+            asset_credits.append(credit)
+            continue
+        img = fetch_pexels(keyword, cache)
         if img is not None:
             bgs.append(PhotoBG(img, W, H, i))
             photos += 1
         else:
             rot = colors[i % 3:] + colors[:i % 3]
             bgs.append(GradientBG(rot, W, H, seed=i * 7 + 3))
-    ctx.log(f"Backgrounds: {photos} stock photos, {len(segs) - photos} procedural ({theme} theme)")
+    if asset_credits:
+        (workdir / "assets.json").write_text(json.dumps(asset_credits, indent=2, ensure_ascii=False),
+                                             encoding="utf-8")
+    procedural = len(segs) - photos - clips
+    ctx.log(f"Backgrounds: {clips} video clips, {photos} stock photos, {procedural} procedural "
+            f"({theme} theme)")
     ctx.step("Scene backgrounds", "done", f"{len(segs)} scenes · {theme}")
     kinds = ["hook"] + ["scene"] * len(script["scenes"]) + ["cta"] + (["loop"] if script.get("loop_line") else [])
     plan_scenes = []
@@ -467,9 +784,18 @@ def render(ctx, topic: dict, script: dict, title: str) -> dict:
             "emoji": (split_emoji(script["hook_on_screen"])[1][:2] if i == 0 else
                       (sc_i.get("emoji") or "") if sc_i else ("👉" if kinds[i] == "cta" else "")),
             "keyword": keywords[min(i, len(keywords) - 1)],
-            "bg": "photo" if isinstance(bg, PhotoBG) else "gradient", "thumb": f"bg_{i}.jpg"})
+            "bg": ("video" if isinstance(bg, VideoBG) else "photo" if isinstance(bg, PhotoBG) else "gradient"),
+            "thumb": f"bg_{i}.jpg"})
+    visuals = (build_visuals(topic, script, bgs, W, H, robot=vcfg.get("robot_host", True))
+               if vcfg.get("generated_visuals", True) else [None] * len(bgs))
+    for i, visual in enumerate(visuals):
+        if visual:
+            plan_scenes[i]["visual"] = visual["label"]
+    visual_count = sum(1 for visual in visuals if visual)
+    ctx.log(f"Visual overlays: {visual_count} generated diagrams/cards")
     music = sorted((config.ASSETS / "music").glob("*.mp3"))
     plan = {"duration": round(total, 2), "fps": FPS, "width": W, "height": H, "frames": nframes,
+            "caption_mode": caption_mode,
             "theme": theme, "theme_colors": [_hex(c) for c in colors], "accent": _hex(ACCENT),
             "scenes": plan_scenes, "words": [[w, round(a, 2), round(b, 2)] for w, (a, b) in zip(words, times)],
             "decisions": {"theme": theme_d, "font": font_d, "chunking": chunk_d},
@@ -487,12 +813,18 @@ def render(ctx, topic: dict, script: dict, title: str) -> dict:
               + [emoji_img(s.get("emoji", "") or split_emoji(s["on_screen_text"])[1][:2], 150) for s in script["scenes"]]
               + [emoji_img("👉", 150), None])
 
-    # Caption chunks: groups of up to 3 words, broken at punctuation
+    # Captions: clean phrase cards by default, karaoke word-pop as an option.
     chunks = build_chunks(words, chunk_d["chosen"])
     chunk_of = {}
     for ci, ch in enumerate(chunks):
         for i in ch:
             chunk_of[i] = ci
+    phrase_spans = []
+    if caption_mode == "phrase":
+        for ch in build_chunks(words, max(2, min(12, int(vcfg.get("caption_words", 6))))):
+            if ch:
+                phrase_spans.append((times[ch[0]][0], times[ch[-1]][1],
+                                     " ".join(words[i] for i in ch)))
 
     out = workdir / "reel.mp4"
     music = sorted((config.ASSETS / "music").glob("*.mp3"))
@@ -506,14 +838,18 @@ def render(ctx, topic: dict, script: dict, title: str) -> dict:
                 "-map", "0:v", "-map", "[a]"]
     else:
         cmd += ["-map", "0:v", "-map", "1:a"]
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf",
+            str(max(0, min(51, int(vcfg.get("crf", 19))))), "-pix_fmt", "yuv420p",
             "-r", str(FPS), "-g", str(FPS * 2), "-c:a", "aac", "-b:a", "192k",
             "-t", f"{total:.3f}", "-movflags", "+faststart", str(out)]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
 
     thumb = workdir / "thumb.jpg"
-    XF = 0.25  # crossfade seconds
+    XF = float(vcfg.get("transition_seconds", 0.25))  # crossfade seconds
     bar_bg = Image.new("RGBA", (W, 12), (255, 255, 255, 60))
+    show_titles = vcfg.get("show_titles", True)
+    show_emoji = vcfg.get("show_emoji", True)
+    show_progress = vcfg.get("show_progress_bar", True)
     last_pct = -1
     try:
         for fi in range(nframes):
@@ -522,29 +858,39 @@ def render(ctx, topic: dict, script: dict, title: str) -> dict:
             a, b = scene_t[si]
             p = (t - a) / max(b - a, 1e-3)
             bg = bgs[si]
-            frame = bg.frame(p) if isinstance(bg, PhotoBG) else bg.frame(t)
+            frame = bg.frame(p) if isinstance(bg, (PhotoBG, VideoBG)) else bg.frame(t)
             if si > 0 and 0 <= t - a < XF:  # crossfade from previous scene
                 pb = bgs[si - 1]
-                prev = pb.frame(1.0) if isinstance(pb, PhotoBG) else pb.frame(t)
+                prev = pb.frame(1.0) if isinstance(pb, (PhotoBG, VideoBG)) else pb.frame(t)
                 frame = Image.blend(prev, frame, min(max((t - a) / XF, 0.0), 1.0))
             frame = frame.convert("RGBA")
             frame.alpha_composite(overlay)
 
+            # Generated diagram / chart for this scene (no API key needed)
+            visual = visuals[si] if si < len(visuals) else None
+            if visual is not None:
+                visual_img = visual["image"]
+                if t - a < 0.35:
+                    visual_img = visual_img.copy()
+                    alpha = visual_img.getchannel("A").point(lambda v: int(v * min(1.0, (t - a) / 0.35)))
+                    visual_img.putalpha(alpha)
+                frame.alpha_composite(visual_img, (0, int(4 * math.sin(t * 2.0))))
+
             # Scene title (top third) with pop-in
             st = scene_titles[si]
             k = ease_out_back((t - a) / 0.35)
-            if si == 0:
+            if show_titles and si == 0:
                 # Hook card: big centered text, first ~2.2 s
                 if t < max(2.2, b):
-                    em = emojis[0]
+                    em = emojis[0] if show_emoji else None
                     if em is not None:
                         es = max(1, int(170 * (0.5 + 0.5 * k)))
                         frame.alpha_composite(em.resize((es, es)), ((W - es) // 2, int(H * 0.36) - 230 + (170 - es) // 2))
                     draw_text_center(frame, st.upper(), int(H * 0.36), 118, fill=ACCENT,
                                      scale=0.6 + 0.4 * k, alpha=min(1, (t + 0.05) / 0.2))
-            elif st:
+            elif show_titles and st:
                 y = int(H * 0.22)
-                em = emojis[si] if si < len(emojis) else None
+                em = emojis[si] if show_emoji and si < len(emojis) else None
                 if em is not None:
                     es = int(150 * (0.5 + 0.5 * k))
                     e2 = em.resize((max(es, 1), max(es, 1)))
@@ -552,43 +898,51 @@ def render(ctx, topic: dict, script: dict, title: str) -> dict:
                 draw_text_center(frame, st.upper(), y, 84, fill=(255, 255, 255), scale=0.7 + 0.3 * k,
                                  alpha=min(1, (t - a) / 0.15))
 
-            # Karaoke caption
-            wi = next((i for i, (s0, s1) in enumerate(times) if s0 <= t < s1 + 0.08), None)
-            if wi is None:
-                wi = next((i for i, (s0, _) in enumerate(times) if s0 > t), len(words)) - 1
-            if 0 <= wi < len(words) and t < times[-1][1] + 0.4:
-                ch = chunks[chunk_of[wi]]
-                f = font(92, True)
-                pieces = [words[i].upper() for i in ch]
-                widths = [f.getlength(pc) for pc in pieces]
-                gap = 26
-                tw = sum(widths) + gap * (len(pieces) - 1)
-                if tw > W - 80:  # very long words: shrink
-                    f = font(int(92 * (W - 80) / tw), True)
+            if caption_mode == "phrase":
+                span = next((s for s in phrase_spans if s[0] <= t <= s[1] + 0.25), None)
+                if span:
+                    alpha = max(0.0, min(1.0, (t - span[0]) / 0.15, (span[1] + 0.25 - t) / 0.15))
+                    draw_phrase_caption(frame, span[2], alpha)
+            elif caption_mode == "karaoke":
+                wi = next((i for i, (s0, s1) in enumerate(times) if s0 <= t < s1 + 0.08), None)
+                if wi is None:
+                    wi = next((i for i, (s0, _) in enumerate(times) if s0 > t), len(words)) - 1
+                if 0 <= wi < len(words) and t < times[-1][1] + 0.4:
+                    ch = chunks[chunk_of[wi]]
+                    f = font(92, True)
+                    pieces = [words[i].upper() for i in ch]
                     widths = [f.getlength(pc) for pc in pieces]
+                    gap = 26
                     tw = sum(widths) + gap * (len(pieces) - 1)
-                x = (W - tw) / 2
-                cy = int(H * 0.68)
-                d = ImageDraw.Draw(frame)
-                for i, pc, wdt in zip(ch, pieces, widths):
-                    active = i == wi
-                    if active:
-                        pop = 1 + 0.18 * max(0.0, 1 - (t - times[i][0]) / 0.12)
-                        fa = font(int(f.size * pop), True)
-                        wa = fa.getlength(pc)
-                        d.rounded_rectangle((x - 14 - (wa - wdt) / 2, cy - 12, x + wdt + 14 + (wa - wdt) / 2,
-                                             cy + fa.size + 18), radius=18, fill=ACCENT + (235,))
-                        d.text((x - (wa - wdt) / 2, cy - (fa.size - f.size) / 2), pc, font=fa, fill=(15, 15, 15),
-                               stroke_width=0)
-                    else:
-                        d.text((x, cy), pc, font=f, fill=(255, 255, 255), stroke_width=8, stroke_fill=(0, 0, 0))
-                    x += wdt + gap
+                    if tw > W - 80:  # very long words: shrink
+                        f = font(int(92 * (W - 80) / tw), True)
+                        widths = [f.getlength(pc) for pc in pieces]
+                        tw = sum(widths) + gap * (len(pieces) - 1)
+                    x = (W - tw) / 2
+                    cy = int(H * 0.68)
+                    d = ImageDraw.Draw(frame)
+                    for i, pc, wdt in zip(ch, pieces, widths):
+                        active = i == wi
+                        if active:
+                            pop = 1 + 0.18 * max(0.0, 1 - (t - times[i][0]) / 0.12)
+                            fa = font(int(f.size * pop), True)
+                            wa = fa.getlength(pc)
+                            d.rounded_rectangle((x - 14 - (wa - wdt) / 2, cy - 12,
+                                                 x + wdt + 14 + (wa - wdt) / 2, cy + fa.size + 18),
+                                                radius=18, fill=ACCENT + (235,))
+                            d.text((x - (wa - wdt) / 2, cy - (fa.size - f.size) / 2), pc,
+                                   font=fa, fill=(15, 15, 15), stroke_width=0)
+                        else:
+                            d.text((x, cy), pc, font=f, fill=(255, 255, 255),
+                                   stroke_width=8, stroke_fill=(0, 0, 0))
+                        x += wdt + gap
 
             # Progress bar
-            frame.alpha_composite(bar_bg, (0, 0))
-            pw = int(W * t / total)
-            if pw > 0:
-                frame.alpha_composite(Image.new("RGBA", (pw, 12), ACCENT + (255,)), (0, 0))
+            if show_progress:
+                frame.alpha_composite(bar_bg, (0, 0))
+                pw = int(W * t / total)
+                if pw > 0:
+                    frame.alpha_composite(Image.new("RGBA", (pw, 12), ACCENT + (255,)), (0, 0))
 
             rgb = frame.convert("RGB")
             if fi == int(0.9 * FPS):
@@ -614,6 +968,10 @@ def render(ctx, topic: dict, script: dict, title: str) -> dict:
     except BrokenPipeError:
         err = proc.stderr.read().decode(errors="ignore")
         raise RuntimeError(f"ffmpeg closed the pipe: {err[-800:]}")
+    finally:
+        for bg in bgs:
+            if isinstance(bg, VideoBG):
+                bg.close()
 
     size_mb = out.stat().st_size / 1e6
     ctx.log(f"Rendered {W}x{H} @ {FPS}fps, {total:.1f}s, {nframes} frames, {size_mb:.1f} MB")

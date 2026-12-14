@@ -16,7 +16,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     started REAL, finished REAL,
-    status TEXT,              -- running | awaiting_approval | published | failed | rejected
+    status TEXT,              -- running | awaiting_approval | ready_for_upload | published | failed | rejected
     trigger TEXT,             -- manual | scheduler
     current_stage TEXT,
     error TEXT
@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS reels (
     script TEXT, title TEXT, caption TEXT, hashtags TEXT,
     duration REAL, video_path TEXT, thumb_path TEXT,
     critic_score REAL, predicted_views TEXT,
-    status TEXT,              -- awaiting_approval | uploading | published | rejected | failed
+    status TEXT,              -- awaiting_approval | ready_for_upload | uploading | published | rejected | failed
     published_at REAL, post_url TEXT,
     views INTEGER, likes INTEGER, comments INTEGER, shares INTEGER, saves INTEGER,
     metrics_updated REAL

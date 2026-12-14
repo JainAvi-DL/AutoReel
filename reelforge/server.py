@@ -50,18 +50,19 @@ def state():
     cfg = config.load()
     runs = db.q("SELECT status, started, finished FROM runs")
     reels = db.q("SELECT status, views, critic_score FROM reels")
-    done = [r for r in runs if r["finished"] and r["status"] in ("published", "awaiting_approval")]
+    done = [r for r in runs if r["finished"] and r["status"] in ("published", "awaiting_approval", "ready_for_upload")]
     latest = db.q1("SELECT id FROM runs ORDER BY id DESC LIMIT 1")
     views = [r["views"] for r in reels if r["views"]]
     return {
         "running": orchestrator.is_running(),
-        "llm": llm.status() if llm._client is not None or llm._client_err else {"online": None, "model": cfg["llm"]["model"]},
+        "llm": llm.status(),
         "pexels": bool(config.env("PEXELS_API_KEY")),
         "kpis": {
             "runs": len(runs),
             "success_rate": round(100 * len(done) / len(runs)) if runs else 0,
             "published": sum(r["status"] == "published" for r in reels),
             "awaiting": sum(r["status"] == "awaiting_approval" for r in reels),
+            "ready": sum(r["status"] in ("ready_for_upload", "failed") for r in reels),
             "avg_score": round(statistics.mean([r["critic_score"] for r in reels if r["critic_score"]]), 1) if reels else 0,
             "total_views": sum(views),
             "avg_render_min": round(statistics.mean([(r["finished"] - r["started"]) / 60 for r in done]), 1) if done else 0,
@@ -107,6 +108,13 @@ def reels(status: str | None = None):
 def approve(reel_id: int, body: dict = Body(default={})):
     if not orchestrator.approve(reel_id, body.get("caption"), body.get("hashtags")):
         raise HTTPException(400, "Reel is not awaiting approval")
+    return {"ok": True, "status": "ready_for_upload"}
+
+
+@app.post("/api/reels/{reel_id}/publish")
+def publish(reel_id: int, body: dict = Body(default={})):
+    if not orchestrator.publish(reel_id, body.get("caption"), body.get("hashtags")):
+        raise HTTPException(400, "Reel is not ready for upload")
     return {"ok": True}
 
 
@@ -206,6 +214,11 @@ def trends_latest():
 @app.get("/api/config")
 def get_config():
     return config.load()
+
+
+@app.get("/api/models")
+def available_models(provider: str = "gemini"):
+    return llm.list_models(provider)
 
 
 @app.post("/api/config")

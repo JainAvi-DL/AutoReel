@@ -82,7 +82,7 @@ def history_insights() -> dict:
     }
 
 
-def review(ctx, topic: dict, script: dict, insights: dict) -> tuple[dict, str]:
+def review(ctx, topic: dict, script: dict, insights: dict, provider: str | None = None) -> tuple[dict, str]:
     secs = ctx.cfg["script"]["target_seconds"]
     wc = word_count(script)
 
@@ -116,22 +116,33 @@ def review(ctx, topic: dict, script: dict, insights: dict) -> tuple[dict, str]:
         lo = 1000 * max(1, overall // 10)
         return {"scores": scores, "overall": overall, "verdict": verdict,
                 "predicted_views": f"{lo // 1000}k-{lo * 4 // 1000}k", "strengths": ["clear structure"],
-                "fixes": fixes, "reasoning": "Offline heuristic score (no Claude credentials)."}
+                "fixes": fixes, "reasoning": "Offline heuristic score (AI provider unavailable)."}
 
     scenes = "\n".join(f"  {i + 1}. [{s['on_screen_text']}] {s['narration']}" for i, s in enumerate(script["scenes"]))
+    facts = (topic.get("research") or {}).get("facts") or []
+    research_block = ""
+    if facts:
+        notes = "\n".join(f"- {f['text']} (source: {f['source']})" for f in facts[:8])
+        research_block = f"RESEARCH NOTES:\n{notes}\n\n"
     data, src = llm.ask_json(
         system=("You are a ruthless short-form virality analyst. You predict how an Instagram Reel will "
                 "perform BEFORE it is made, using retention science and the creator's own historical data. "
                 "Be calibrated: most reels are average; reserve 85+ for genuinely exceptional scripts. "
-                "Flag any factual claim that looks wrong as a fix."),
+                "Do not approve a script that is generic, information-free, or could be pasted unchanged onto "
+                "an unrelated topic. Require every scene to add a specific fact, explanation or example. "
+                "Flag any factual claim that looks wrong or unsupported as a fix."),
         prompt=(f"Topic: {topic['topic']} (category: {topic.get('category')}, trend strength "
                 f"{topic.get('trend_strength')}, why now: {topic.get('why_now')})\n"
                 f"Target length: {secs}s; script has {wc} words.\n\n"
                 f"HOOK ({script['hook_style']}): {script['hook']}\nHOOK TEXT: {script['hook_on_screen']}\n"
                 f"SCENES:\n{scenes}\nCTA: {script['cta']}\nLOOP: {script.get('loop_line', '')}\n\n"
+                f"{research_block}"
                 f"CHANNEL HISTORY (aggregated from past published reels):\n{insights}\n\n"
                 "Score each dimension 0-100. If history is cold_start, score history_alignment from "
-                "general short-form benchmarks. Verdict: approve if this is ready to publish, revise if "
-                "fixable, reject if the topic itself won't work. Give concrete fixes the writer can apply."),
-        schema=CRITIC_SCHEMA, fallback=fallback)
+                "general short-form benchmarks. Verdict: approve when the script is publishable with no "
+                "major factual or structural problems, even if minor polish is possible; revise only "
+                "for major issues that need another draft; reject if the topic itself won't work. "
+                "Do not withhold approval just to request minor wording changes. Give concrete fixes "
+                "the writer can apply."),
+        schema=CRITIC_SCHEMA, fallback=fallback, provider=provider)
     return data, src

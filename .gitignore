@@ -16,6 +16,8 @@ cookies*.json
 # Runtime data: database, Instagram browser session, rendered reels
 data/
 output/
+reviewreels/
+test/
 *.db
 *.sqlite*
 *.log

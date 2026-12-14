@@ -1,7 +1,7 @@
 """Stage 1 — Trend discovery.
 
-Pulls live signals from several free sources (no API keys needed), then asks Claude to
-turn the raw headlines into reel-worthy topic angles that fit the channel's niche.
+Pulls live signals from several free sources plus optional Ollama web search, then asks the
+configured LLM to turn raw headlines into reel-worthy topic angles that fit the channel's niche.
 """
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import random
 import feedparser
 import requests
 
-from .. import db, llm
+from .. import config, db, llm
 
 UA = {"User-Agent": "ReelForge/1.0 (trend research bot)"}
 TIMEOUT = 12
@@ -71,8 +71,32 @@ def _wikipedia() -> list[dict]:
     return out
 
 
+def _ollama_web() -> list[dict]:
+    """Niche-targeted current web results via Ollama's Web Search API."""
+    from .. import ollama_web
+
+    if not config.load().get("trends", {}).get("ollama_web", True):
+        return []
+    if not ollama_web.available():
+        return []
+    niche = config.load()["channel"]["niche"]
+    try:
+        results = ollama_web.search(f"latest {niche} news and trends", max_results=8)
+    except Exception:
+        return []
+    out = []
+    for i, result in enumerate(results):
+        title = result.get("title", "")
+        if not title:
+            continue
+        out.append({"source": "ollama_web", "title": title, "score": 90 - i * 5,
+                    "url": result.get("url", ""), "extra": result.get("content", "")[:200]})
+    return out
+
+
 SOURCES = {"google_trends": _google_trends, "reddit": _reddit,
-           "hackernews": _hackernews, "wikipedia": _wikipedia}
+           "hackernews": _hackernews, "wikipedia": _wikipedia,
+           "ollama_web": _ollama_web}
 
 EVERGREEN = [
     "Why your phone battery dies faster in winter", "The AI that can read your mind from brain scans",
@@ -113,7 +137,7 @@ def run(ctx) -> dict:
     cfg = ctx.cfg
     raw: list[dict] = []
     labels = {"google_trends": "Google Trends", "reddit": "Reddit", "hackernews": "Hacker News",
-              "wikipedia": "Wikipedia"}
+              "wikipedia": "Wikipedia", "ollama_web": "Ollama web search"}
     for name in cfg["trends"]["sources"]:
         fn = SOURCES.get(name)
         if not fn:
@@ -142,19 +166,18 @@ def run(ctx) -> dict:
     ch = cfg["channel"]
 
     def fallback():
-        # Without Claude we can't judge niche fit of raw headlines, so lean on evergreen ideas
-        # and include just one live trend.
-        titles = [t["title"] for t in pool if len(t["title"].split()) >= 3] or []
-        picks = titles[:1] + random.sample(EVERGREEN, k=n)
-        random.shuffle(picks)
+        # Without an AI provider we cannot judge niche fit, so do not mix unrelated
+        # live headlines into the channel. Evergreen ideas are safer than generic
+        # sports/politics/celebrity trends.
+        picks = random.sample(EVERGREEN, k=min(n, len(EVERGREEN)))
         out = []
         for p in picks:
             if p.lower() in recent:
                 continue
             out.append({"topic": p, "angle": f"The surprising truth about {p}",
-                        "category": "trending" if p in titles else "evergreen",
-                        "source_trend": p, "trend_strength": 70 if p in titles else 40,
-                        "niche_fit": 60, "why_now": "currently trending" if p in titles else "evergreen curiosity"})
+                        "category": "evergreen", "source_trend": p,
+                        "trend_strength": 40, "niche_fit": 60,
+                        "why_now": "evergreen curiosity"})
             if len(out) >= n:
                 break
         return {"topics": out}
@@ -168,11 +191,16 @@ def run(ctx) -> dict:
         prompt=(f"Channel niche: {ch['niche']}\nAudience: {ch['audience']}\n"
                 f"Already covered recently (avoid): {sorted(recent)[:30]}\n\n"
                 f"Today's trending signals:\n{listing or '(no live signals — use evergreen high-curiosity ideas)'}\n\n"
-                f"Pick the {n + 2} best reel topics. Prefer topics that are trending AND fit the niche; you may "
-                "bridge a trend into the niche (e.g. a trending event -> the science/tech behind it). "
-                "Avoid tragedies, politics, and anything about private individuals. Rank best first."),
+                f"Pick the {n + 2} best reel topics. Prefer topics that are trending AND fit the niche. "
+                "Only choose topics with a direct, specific connection to the channel niche; do not pick "
+                "sports, politics, celebrity or general news just because it is popular. Return fewer topics "
+                "rather than forcing a weak connection. Avoid tragedies, politics, and anything about private "
+                "individuals. Rank best first."),
         schema=TOPIC_SCHEMA, fallback=fallback)
     topics = sorted(data["topics"], key=lambda t: t["trend_strength"] + t["niche_fit"], reverse=True)[:n]
+    url_by_title = {t["title"].strip().lower(): t.get("url", "") for t in raw if t.get("url")}
+    for topic in topics:
+        topic["url"] = url_by_title.get(str(topic.get("source_trend", "")).strip().lower(), "")
     ctx.step("AI topic selection", "done", f"{len(topics)} topics · {src}")
     ctx.log(f"Selected {len(topics)} topics via {src}: " + " | ".join(t["topic"] for t in topics))
     return {"raw_count": len(raw), "topics": topics, "source": src,
