@@ -83,7 +83,7 @@ Title, a keyword-rich caption, a 3-tier hashtag mix and the best posting hours. 
 ### 1 · Get the code
 
 ```bash
-git clone https://github.com/Amanshakya-code/Instagram-Reel-Automation.git
+git clone https://github.com/JainAvi-DL/AutoReel.git
 cd Instagram-Reel-Automation
 ```
 
