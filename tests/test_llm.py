@@ -123,6 +123,7 @@ def test_invalid_gemini_json_falls_back_to_offline(monkeypatch):
         "prompt",
         {"type": "object", "properties": {}, "required": []},
         fallback=lambda: {"offline": True},
+        failover=False,  # this test is about Gemini alone; failover has its own tests
     )
 
     assert source == "offline"
@@ -194,8 +195,8 @@ def test_zero_quota_model_is_skipped_after_first_failure(monkeypatch):
     monkeypatch.setattr(llm, "_gemini_json", boom)
     schema = {"type": "object", "properties": {}, "required": []}
 
-    first = llm.ask_json("s", "p", schema, fallback=lambda: {"offline": True})
-    second = llm.ask_json("s", "p", schema, fallback=lambda: {"offline": True})
+    first = llm.ask_json("s", "p", schema, fallback=lambda: {"offline": True}, failover=False)
+    second = llm.ask_json("s", "p", schema, fallback=lambda: {"offline": True}, failover=False)
 
     assert first == ({"offline": True}, "offline")
     assert second == ({"offline": True}, "offline")

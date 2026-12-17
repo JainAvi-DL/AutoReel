@@ -1,0 +1,2 @@
+-r requirements.txt
+manim==0.22.1

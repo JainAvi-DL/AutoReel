@@ -77,6 +77,54 @@ def test_ollama_json_uses_local_chat_api(monkeypatch):
     assert captured["payload"]["stream"] is False
     assert captured["payload"]["format"] == schema
     assert captured["timeout"] == 12
+    # A bounded context stops Qwen 3.5 reserving 262k tokens of RAM; thinking is off.
+    assert captured["payload"]["options"]["num_ctx"] == llm.OLLAMA_DEFAULT_CTX
+    assert captured["payload"]["think"] is False
+
+
+def test_ollama_out_of_memory_error_is_readable(monkeypatch):
+    class Response:
+        status_code = 500
+        text = json.dumps({"error": "llama-server reported out-of-memory during startup"})
+
+        def raise_for_status(self):
+            raise requests.HTTPError(response=self)
+
+    monkeypatch.setattr(requests, "post", lambda url, json, timeout: Response())
+    monkeypatch.setattr(llm.config, "load",
+                        lambda: {"llm": {"ollama": {"model": "qwen3.5:4b", "num_ctx": 4096}}})
+    client = {"host": "http://127.0.0.1:11434", "models": ["qwen3.5:4b"]}
+    with pytest.raises(llm.OllamaError) as err:
+        llm._ollama_json(client, "s", "p", {"type": "object"}, 100)
+    assert "out-of-memory" in str(err.value) and "num_ctx" in str(err.value)
+
+
+def test_ollama_retries_without_think_for_models_that_reject_it(monkeypatch):
+    calls = []
+
+    class Bad:
+        status_code = 400
+        text = json.dumps({"error": "\"llama3.1:8b\" does not support thinking"})
+
+        def raise_for_status(self):
+            raise requests.HTTPError(response=self)
+
+    class Good:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"message": {"content": "{}"}}
+
+    def fake_post(url, json, timeout):
+        calls.append(dict(json))
+        return Bad() if len(calls) == 1 else Good()
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(llm.config, "load", lambda: {"llm": {"ollama": {"model": "llama3.1:8b"}}})
+    client = {"host": "http://127.0.0.1:11434", "models": ["llama3.1:8b"]}
+    assert llm._ollama_json(client, "s", "p", {"type": "object"}, 100) == {}
+    assert "think" in calls[0] and "think" not in calls[1]
 
 
 def test_ollama_json_requires_installed_model(monkeypatch):

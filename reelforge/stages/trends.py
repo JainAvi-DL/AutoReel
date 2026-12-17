@@ -11,7 +11,33 @@ import random
 import feedparser
 import requests
 
-from .. import config, db, llm
+from .. import config, db, decisions, factcheck, llm, scoring
+
+
+def trend_link(topic: dict, raw: list[dict]) -> tuple[str, str]:
+    """(url, trend title) of the signal a topic was written from, or ("", "").
+
+    The model often rewrites the trend title it was given ("Rtings TV firmware cheating" for
+    "Rtings discovers TV firmware mentioning their name, used to cheat during testing"), so an
+    exact match failed in run 16 and research never read the real story. The best signal by
+    shared key words (at least 2) is used instead.
+    """
+    with_url = [t for t in raw if t.get("url")]
+    wanted = str(topic.get("source_trend", "")).strip().lower()
+    for t in with_url:
+        if t["title"].strip().lower() == wanted:
+            return t["url"], t["title"]
+    want = {factcheck.stem(w) for w in factcheck.terms(f"{topic.get('source_trend', '')} {topic.get('topic', '')}",
+                                                         generic=False)}
+    best, best_hits = None, 0
+    for t in with_url:
+        have = {factcheck.stem(w) for w in factcheck.terms(t["title"], generic=False)}
+        hits = len(want & have)
+        if hits > best_hits or (hits == best_hits and best is not None and t.get("score", 0) > best.get("score", 0)):
+            best, best_hits = t, hits
+    if best is not None and best_hits >= 2:
+        return best["url"], best["title"]
+    return "", ""
 
 UA = {"User-Agent": "ReelForge/1.0 (trend research bot)"}
 TIMEOUT = 12
@@ -136,6 +162,7 @@ TOPIC_SCHEMA = {
 def run(ctx) -> dict:
     cfg = ctx.cfg
     raw: list[dict] = []
+    counts: dict[str, int] = {}  # signals per source, for the trends QA
     labels = {"google_trends": "Google Trends", "reddit": "Reddit", "hackernews": "Hacker News",
               "wikipedia": "Wikipedia", "ollama_web": "Ollama web search"}
     for name in cfg["trends"]["sources"]:
@@ -147,9 +174,11 @@ def run(ctx) -> dict:
         try:
             items = fn(cfg["trends"]["geo"]) if name == "google_trends" else fn()
             raw += items
+            counts[name] = len(items)
             ctx.step(lbl, "done" if items else "skipped", f"{len(items)} signals" if items else "blocked / empty")
             ctx.log(f"{name}: {len(items)} signals")
         except Exception as e:
+            counts[name] = 0
             ctx.step(lbl, "failed", type(e).__name__)
             ctx.log(f"{name}: unavailable ({type(e).__name__})", "warn")
 
@@ -195,13 +224,27 @@ def run(ctx) -> dict:
                 "Only choose topics with a direct, specific connection to the channel niche; do not pick "
                 "sports, politics, celebrity or general news just because it is popular. Return fewer topics "
                 "rather than forcing a weak connection. Avoid tragedies, politics, and anything about private "
-                "individuals. Rank best first."),
+                "individuals. Write each topic as something research can check: a fact, a 'how/why' "
+                "explanation, or an open question. Never state an opinion, moral or legal judgement as fact "
+                "(not 'X is a human right' or 'X is theft'; ask 'Should X be...?' or say who argues it). "
+                "Copy `source_trend` exactly from the signal list. Rank best first."),
         schema=TOPIC_SCHEMA, fallback=fallback)
-    topics = sorted(data["topics"], key=lambda t: t["trend_strength"] + t["niche_fit"], reverse=True)[:n]
-    url_by_title = {t["title"].strip().lower(): t.get("url", "") for t in raw if t.get("url")}
+    # Points: the model's trend strength and niche fit, plus novelty against our last 30 reels.
+    recent_topics = [r["topic"] for r in db.q("SELECT topic FROM reels ORDER BY id DESC LIMIT 30")]
+    options = []
+    for t in data["topics"]:
+        pts, breakdown, why = scoring.topic_points(t, recent_topics)
+        t["points"], t["points_breakdown"] = pts, breakdown
+        options.append(decisions.option(t["topic"][:70], pts, breakdown, why=scoring.short(why, 140)))
+    topics = sorted(data["topics"], key=lambda t: -t["points"])[:n]
+    decisions.decide(ctx, "trends", "topics", options, chosen=[t["topic"][:70] for t in topics],
+                     rule=f"top {n} by points (trend strength 45% + niche fit 35% + novelty 20%)",
+                     note=f"candidates proposed by {src}", detail_lines=n + 2)
     for topic in topics:
-        topic["url"] = url_by_title.get(str(topic.get("source_trend", "")).strip().lower(), "")
+        topic["url"], matched = trend_link(topic, raw)
+        if matched and matched.strip().lower() != str(topic.get("source_trend", "")).strip().lower():
+            ctx.log(f"Trend link for '{topic['topic'][:50]}': matched signal '{matched[:70]}' by key words")
     ctx.step("AI topic selection", "done", f"{len(topics)} topics · {src}")
     ctx.log(f"Selected {len(topics)} topics via {src}: " + " | ".join(t["topic"] for t in topics))
-    return {"raw_count": len(raw), "topics": topics, "source": src,
+    return {"raw_count": len(raw), "topics": topics, "source": src, "source_counts": counts,
             "top_signals": [{"source": t["source"], "title": t["title"], "score": round(t["score"])} for t in raw[:15]]}

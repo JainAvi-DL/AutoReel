@@ -251,7 +251,7 @@ const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&
 const api=p=>fetch(p,{headers:{"Content-Type":"application/json"}}).then(r=>{if(!r.ok)throw new Error(r.status);return r.json()});
 const STAGES=["trends","script","critic","video","metadata","upload"];
 const SNAME={trends:"📡 Trends",script:"✍️ Script",critic:"🧠 Critic",video:"🎬 Edit & Render",metadata:"#️⃣ Copy",upload:"📤 Upload"};
-const TRACKS=[["bg","V1","BACKGROUND"],["ti","V2","TITLES"],["cap","V3","CAPTIONS"],["fx","FX","EMOJI · FX"],["vo","A1","VOICE"],["mu","A2","MUSIC"]];
+const TRACKS=[["bg","V1","BACKGROUND"],["tr","TR","TRANSITIONS"],["ti","V2","TITLES"],["mo","MO","MOTION"],["cap","V3","CAPTIONS"],["fx","FX","EMOJI · FX"],["host","HO","PRESENTER · 3D"],["vo","A1","VOICE"],["sfx","A2","SOUND FX"],["mu","A3","MUSIC"]];
 let R=null, SPEED=2, SKIP=false, tok={c:true}, follow=true, previewTs=0, DUR=35, startedAt=0;
 const CANCEL=new Error("cancel");
 
@@ -347,6 +347,9 @@ function waveform(canvas,words,d,color="#38e0b0"){const w=canvas.width=canvas.cl
 /* ───────── monitor ───────── */
 function monitor(side=""){return `<div class="monwrap"><div class="mon" id="mon"><div class="mbg" id="mbg"></div><div class="mshade"></div><div class="memoji" id="memo"></div><div class="mtitle" id="mtit"></div><div class="mcap" id="mcap"></div><div class="mprog" id="mprog"></div><div class="safe"></div><div class="mtc" id="mtc">00:00.00</div></div>${side?`<div class="mside" id="mside">${side}</div>`:""}</div>`}
 let FONT="'Segoe UI Black','Segoe UI'",FONTW=900;
+// Free asset library (fonts, icons, packs, motion names): loaded once for the left panel.
+let LIB=null;
+api("/api/library").then(l=>{LIB=l;if(l.fonts_css){const k=document.createElement("link");k.rel="stylesheet";k.href=l.fonts_css;document.head.appendChild(k)}}).catch(()=>{});
 function monScene(sc,{bg,title=true,cap,t}={}){if(!$("#mon"))return;const P=out("video").plan;
   if(bg)$("#mbg").style.background=bg;else if(sc)$("#mbg").style.background=`url(/api/runs/${R.id}/asset/${sc.thumb}) center/cover`;
   const ti=$("#mtit");ti.className="mtitle"+(sc?.kind==="hook"?" hook":"");ti.textContent=title&&sc?sc.title:"";ti.style.fontFamily=FONT;ti.style.fontWeight=FONTW;
@@ -473,17 +476,37 @@ async function sceneEdit(){
   if(D){FONT=(D.font.candidates.find(c=>c.name===D.font.chosen)||{}).css||FONT;FONTW=(D.font.candidates.find(c=>c.name===D.font.chosen)||{}).weight||900;}
   buildTracks();ruler(P.duration);setPH(0);hint("");
   const usedF=D?D.font.chosen:"Segoe UI Black";const FC=D?D.font.candidates:[{name:"Segoe UI Black",css:FONT,weight:900,widest_px:"–"}];
+  const PACK=P.style_pack&&LIB?(LIB.packs||[]).find(p=>p.id===P.style_pack):null;
+  const sample=esc(P.scenes[0].title||"Wait for it");
+  const bgName=s=>s.bg==="photo"?(s.free_photo?"free photo":"stock photo"):s.bg;
+  const libFonts=()=>{
+    if(!LIB||!LIB.status.ready)return `<div class="mut" style="font-size:11px">Library fonts not downloaded (python -m reelforge.library fetch)</div>`;
+    const used=PACK?Object.entries(PACK.fonts).map(([role,stack])=>`<div class="fnt"><div class="smp" style="font-family:${esc(stack)}">${sample}</div><div class="nm">${esc(role)} · ${esc(stack.split(",")[0].replace(/'/g,""))}</div></div>`).join(""):"";
+    return (used?`<div class="sec">Pack fonts · ${esc(PACK.label)}</div>${used}`:"")+
+      `<div class="sec">Free font library (${LIB.status.fonts})</div>${(LIB.status.font_families||[]).map(f=>`<div class="fnt"><div class="smp" style="font-family:'${esc(f)}';font-size:15px">${esc(f)} · क ख ग</div></div>`).join("")}`;
+  };
+  const motionTab=()=>{
+    const MP=P.motion_plan||[];
+    if(!MP.length)return `<div class="sec">Motion presets</div>${P.motion.map((m,k)=>`<div class="shape motion" id="mo${k}"><div class="sw"><i style="animation-duration:${1+k*.2}s"></i></div><div>${esc(m.name)}<div class="mut" style="font-size:10.5px">${esc(m.curve)}${m.ms?` · ${m.ms}ms`:""}</div></div></div>`).join("")}`;
+    const why=(slot,n)=>LIB&&LIB.motion[slot]&&LIB.motion[slot][n]?LIB.motion[slot][n]:(n==="cut"?"first scene: no transition":"");
+    return `<div class="sec">Motion plan · ${esc(PACK?PACK.label:P.style_pack)}</div>${MP.map(m=>{const s=P.scenes[m.scene]||{};return `<div class="shape motion" id="mo${m.scene}"><div class="sw"><i style="animation-duration:${1+m.scene*.15}s"></i></div><div><b>${m.scene}</b> ${esc((s.title||s.kind||"").slice(0,22))}<div class="mut" style="font-size:10.5px">enter <b>${esc(m.enter)}</b> (${esc(why("enter",m.enter))}) · transition <b>${esc(m.transition)}</b> (${esc(why("transition",m.transition))}) · emphasis <b>${esc(m.emphasis)}</b></div></div></div>`}).join("")}
+      ${LIB?`<div class="sec">All motion presets</div>${Object.entries(LIB.motion).map(([slot,names])=>`<div class="mut" style="font-size:11px;margin:4px 0"><b>${esc(slot)}</b>: ${Object.keys(names).map(esc).join(", ")}</div>`).join("")}`:""}`;
+  };
   leftTabs([
-    ["media","Media",()=>`<div class="sec">Scene backgrounds · ${P.scenes.filter(s=>s.bg==="photo").length?"stock":"procedural"}</div><div class="grid2">${P.scenes.map(s=>`<div class="asset" id="as${s.i}"><img src="/api/runs/${R.id}/asset/${s.thumb}"><div class="cap2">${s.kind} · ${esc(s.keyword).slice(0,18)}</div></div>`).join("")}</div>`],
-    ["fonts","Fonts",()=>`<div class="sec">Typefaces on this machine</div>${FC.map((f,k)=>`<div class="fnt" id="fn${k}"><div class="smp" style="font-family:${f.css};font-weight:${f.weight}">${esc(P.scenes[0].title||"Wait for it")}</div><div class="nm">${esc(f.name)} · widest caption ${f.widest_px}px</div></div>`).join("")}`],
-    ["shapes","Shapes",()=>`<div class="sec">Graphics</div>
+    ["media","Media",()=>`<div class="sec">Scene backgrounds · ${P.scenes.filter(s=>s.bg==="photo"&&!s.free_photo).length?"stock":P.scenes.some(s=>s.free_photo)?"free photos + drawn":"drawn by the style pack"}</div><div class="grid2">${P.scenes.map(s=>`<div class="asset" id="as${s.i}"><img src="/api/runs/${R.id}/asset/${s.thumb}"><div class="cap2">${s.kind} · ${esc(bgName(s))} · ${esc(s.keyword).slice(0,14)}</div></div>`).join("")}</div>
+      ${P.media&&P.media.source_page?`<div class="sec">Source page (browser-window scene)</div><div class="asset"><img src="/api/runs/${R.id}/asset/source_page.jpg" style="object-fit:cover;object-position:top"><div class="cap2">trend's own page</div></div>`:""}`],
+    ["fonts","Fonts",()=>(P.engine==="html"?libFonts():"")+`<div class="sec">${P.engine==="html"?"Pillow fallback fonts (this machine)":"Typefaces on this machine"}</div>${FC.map((f,k)=>`<div class="fnt" id="fn${k}"><div class="smp" style="font-family:${f.css};font-weight:${f.weight}">${sample}</div><div class="nm">${esc(f.name)} · widest caption ${f.widest_px}px</div></div>`).join("")}`],
+    ["shapes","Shapes",()=>`${PACK?`<div class="sec">Style pack · ${esc(PACK.label)}</div><div class="shape"><div class="sw" style="background:${esc(PACK.colors.bg)};color:${esc(PACK.colors.accent)};font:900 11px sans-serif">Aa</div><div>${esc(PACK.mood)}<div class="mut" style="font-size:10.5px">background: ${esc(PACK.bg)}</div></div></div>`:""}
+      ${LIB&&LIB.status.ready?`<div class="sec">Free library</div><div class="mut" style="font-size:11px">${LIB.status.icons} icons (Lucide ISC + Tabler MIT) · world map ${LIB.status.maps?"✓":"✗"} · cards: number, bar/line chart, table, timeline, process, terminal, dialogue, versus, concept, headline, map, source page</div>`:""}
+      <div class="sec">Graphics</div>
       <div class="shape" id="shp-pill"><div class="sw" style="background:#0c0f14"><span style="background:${P.accent};color:#111;font-weight:900;font-size:10px;padding:2px 5px;border-radius:5px">WORD</span></div>Active-word pill</div>
       <div class="shape" id="shp-bar"><div class="sw" style="background:#0c0f14"><span style="width:34px;height:4px;background:${P.accent};border-radius:3px"></span></div>Progress bar</div>
       <div class="shape"><div class="sw" style="background:linear-gradient(#000,#0000 40%,#0000 60%,#000)"></div>Legibility vignette</div>
       <div class="shape"><div class="sw" style="background:#0c0f14;color:${P.accent};font:900 11px 'Segoe UI Black'">HOOK</div>Hook title card</div>
       <div class="sec">Emoji</div>${P.scenes.filter(s=>s.emoji).map(s=>`<span class="emo" id="em${s.i}">${esc(s.emoji)}</span>`).join("")}`],
-    ["motion","Motion",()=>`<div class="sec">Motion presets</div>${P.motion.map((m,k)=>`<div class="shape motion" id="mo${k}"><div class="sw"><i style="animation-duration:${1+k*.2}s"></i></div><div>${esc(m.name)}<div class="mut" style="font-size:10.5px">${esc(m.curve)}${m.ms?` · ${m.ms}ms`:""}</div></div></div>`).join("")}`],
+    ["motion","Motion",motionTab],
     ["audio","Audio",()=>`<div class="sec">Tracks</div><div class="shape" id="au-vo"><div class="sw" style="background:#0f3d33">🎙️</div><div>Voiceover<div class="mut" style="font-size:10.5px">${P.audio.duration}s · ${esc(P.audio.voice.split("-").slice(-1)[0])}</div></div></div>
+      ${P.media&&P.media.sfx&&P.engine==="html"?`<div class="shape"><div class="sw" style="background:#3d2a0f">🔊</div><div>Sound effects<div class="mut" style="font-size:10.5px">whoosh · pop · tick · ding · boom (made by ReelForge, free)</div></div></div>`:""}
       <div class="shape" id="au-mu"><div class="sw" style="background:#2b2350">🎵</div><div>${P.audio.music?esc(P.audio.music):"No music in assets/music"}<div class="mut" style="font-size:10.5px">${P.audio.music?"ducked under voice":"add an mp3 to enable"}</div></div></div>`],
   ],"media");
   win("program-monitor — 1080×1920 @ 60fps",monitor(`<div class="card" style="margin:0"><h4>🎞️ Sequence</h4><div class="kv"><span>Scenes</span><span>${P.scenes.length}</span><span>Duration</span><span>${P.duration}s</span><span>Frames</span><span>${P.frames}</span><span>Words</span><span>${P.words.length}</span></div></div>`));
@@ -523,12 +546,20 @@ async function sceneEdit(){
     setPH(sc.start);monScene(sc,{title:false,t:sc.start,cap:""});await sleep(120);
     if(sc.title){clip("ti",sc.start,Math.min(sc.end,sc.start+Math.max(1.2,(sc.end-sc.start)*.9)),"ti",`<span class="cl" style="font-family:${FONT};font-weight:${FONTW}">${esc(sc.title)}</span>`);monScene(sc,{t:sc.start,cap:""});}
     if(sc.emoji)clip("fx",sc.start,sc.start+Math.min(1.4,sc.end-sc.start),"fx",`<span class="cl">${esc(sc.emoji)} pop-in</span>`);
-    if(sc.i>0){const dd=document.createElement("div");dd.className="dia";dd.style.left=(sc.start/DUR*100)+"%";dd.title="crossfade";lane("bg").appendChild(dd);}
+    if(sc.i>0){const tname=(sc.motion&&sc.motion.transition)||"crossfade";
+      const dd=document.createElement("div");dd.className="dia";dd.style.left=(sc.start/DUR*100)+"%";dd.title=tname;lane("bg").appendChild(dd);
+      clip("tr",Math.max(0,sc.start-0.15),Math.min(P.duration,sc.start+0.6),"fx",`<span class="cl">⇄ ${esc(tname.replace(/^gl:/,"GL "))}</span>`);}
     await sleep(150);
   }
+  // presenter and 3D model (Phase 4; known once the render has run)
+  const EF=P.effects||{};
+  if(EF.presenter){const lk=EF.presenter_look||{};clip("host",0,P.duration,"ti",`<span class="cl">🧑 Open Peeps host · ${esc(lk.hair||"")} · lip-sync</span>`);}
+  for(const v of (P.visual_plan||[])){if(v.kind!=="model3d"&&v.alternate!=="model3d")continue;const sc=P.scenes[v.scene];if(sc)clip("host",sc.start,sc.end,"fx",`<span class="cl">🧊 3D ${esc((EF.models||[]).join(", ")||"model")}</span>`);}
   // 5) motion presets
   await agentTab("motion");await act("Applying motion presets","pop-ins · word pop · crossfades · drift");
   for(const [k,m] of P.motion.entries()){const el=$("#mo"+k);if(!el)continue;hot(el);await moveTo(el,260);await sleep(150);hot(el,false);}
+  for(const m of (P.motion_plan||[])){const sc=P.scenes[m.scene];if(!sc)continue;
+    clip("mo",sc.start,Math.min(sc.end,sc.start+Math.max(1.2,(sc.end-sc.start)*.9)),"ti",`<span class="cl">↗ ${esc(m.enter)} · ✦ ${esc(m.emphasis)}</span>`);}
   // 6) captions
   await agentTab("shapes");await drag($("#shp-pill"),laneSlot("cap",0.5),`<span style="background:${P.accent};color:#111;font-weight:900;padding:2px 6px;border-radius:5px">WORD</span>`,600);
   await act("Generating word-level captions",`${P.words.length} words · ${CH} per caption`);
@@ -540,6 +571,10 @@ async function sceneEdit(){
   await drag($("#au-vo"),laneSlot("vo",0.5),"🎙️ voiceover.wav",650);
   const vo=clip("vo",0,P.audio.duration,"vo",`<canvas></canvas>`);waveform(vo.querySelector("canvas"),W,P.audio.duration);
   if(P.audio.music){await drag($("#au-mu"),laneSlot("mu",0.5),"🎵 "+esc(P.audio.music),600);const mu=clip("mu",0,P.duration,"mu",`<span class="cl">🎵 ${esc(P.audio.music)} · −18 dB</span>`);}
+  if((P.sfx||[]).length){await act("Placing sound effects",`${P.sfx.length} hits · ${[...new Set(P.sfx.map(s=>s[1]))].join(" · ")}`);
+    const icons={whoosh:"💨",swish:"💨",pop:"🔹",tick:"⌨",ding:"🔔",boom:"💥"};
+    let lastT=-9;for(const [t,name] of P.sfx){if(name==="tick"&&t-lastT<0.5)continue;lastT=t;   // ticks come in bursts: one chip per burst
+      clip("sfx",t,Math.min(P.duration,t+0.45),"mu",`<span class="cl">${icons[name]||"♪"} ${esc(name)}</span>`);await sleep(25);}}
   // 8) preview scrub
   await act("Previewing the edit","checking timing, captions and safe areas");
   await moveTo($("#mon"),500);
@@ -562,11 +597,12 @@ function legacyPlan(){const v=out("video"),s=out("script").winner;if(!s||!v.dura
 /* ───── render ───── */
 async function sceneRender(){
   const P=out("video").plan||legacyPlan();
-  await act(`Rendering ${P.frames} frames @ ${P.fps}fps`,"Pillow compositor → ffmpeg H.264 · CRF 19 · AAC 192k");
+  const ENG=P.engine==="html"?"HTML engine (Chromium + GSAP screenshots)":"Pillow compositor";
+  await act(`Rendering ${P.frames} frames @ ${P.fps}fps`,`${ENG} → ffmpeg H.264 · CRF ${P.crf||19} · AAC 192k`);
   win("render — encoding reel.mp4",`<div class="monwrap"><div class="mon" id="mon"><img class="live" id="rlive" alt=""><div class="rover"><div class="rt"><span id="rpct">0%</span><span id="rfr">frame 0</span></div><div class="bar"><i id="rbar"></i></div></div><div class="safe"></div></div></div>`);
   insp("Render",`<div class="card"><h4>⚙️ Encoder</h4><div class="kv"><span>Codec</span><span>H.264 High · yuv420p</span><span>Quality</span><span>CRF 19 · veryfast</span><span>Audio</span><span>AAC 192 kb/s</span><span>Frames</span><span>${P.frames}</span></div></div>
     <div class="card"><h4>📈 Progress</h4><div class="big" id="rbig">0%</div><div class="kv" style="margin-top:8px"><span>Throughput</span><span id="rfps">–</span><span>ETA</span><span id="reta">–</span></div></div>
-    <div class="card"><h4>✅ Quality checks</h4><div id="qc">${["Resolution 1080×1920","60 fps constant","Audio track muxed","Duration "+P.duration+"s","Captions inside safe area"].map((q,k)=>`<div class="qc" id="q${k}"><span class="si pending"></span>${q}</div>`).join("")}</div></div>`);
+    <div class="card"><h4>✅ Quality checks</h4><div id="qc">${[`Resolution ${P.width||1080}×${P.height||1920}`,`${P.fps} fps constant`,"Audio track muxed"+((P.sfx||[]).length?` · ${P.sfx.length} sound effects`:""),P.loudness_target?`Loudness ${P.loudness_target} LUFS`:"Loudness as recorded","Duration "+P.duration+"s","Captions inside safe area"].concat(P.effects?[`Film look: grain ${P.effects.fx.grain} · leaks ${P.effects.fx.leaks.length?"on":"off"} · vignette ${P.effects.fx.vignette}`,`${P.effects.gl_transitions.length} GPU transitions · ${P.effects.depth_photos}/${P.effects.photos} photos in 2.5D`,`Drawn on ${P.effects.gpu?"the graphics chip":"software WebGL / CPU"}`+(P.effects.workers>1?` · ${P.effects.workers} browsers at once`:"")+(P.render_seconds?` in ${Math.round(P.render_seconds)}s`:"")]:[]).concat(P.director?[`Director edit review ${Math.round(P.director.points)}/100 · ${(P.director.applied||[]).length} change(s) applied`]:[]).map((q,k)=>`<div class="qc" id="q${k}"><span class="si pending"></span>${q}</div>`).join("")}</div></div>`);
   await moveTo($("#mon"),500);
   const vs=st("video");let lastTs=0;
   const tick=()=>{const done=ended("video")&&out("video").video_path;const p=done?100:(PROG.video||0);
@@ -588,7 +624,7 @@ async function sceneRender(){
   tick();if(st("video").status==="failed")return false;
   $("#rbig").textContent="100%";$("#reta").textContent="done";
   await act("Quality check & playback","final cut");
-  for(let k=0;k<5;k++){const q=$("#q"+k);q.querySelector(".si").className="si done";q.querySelector(".si").textContent="✓";await sleep(220);}
+  for(let k=0;$("#q"+k);k++){const q=$("#q"+k);q.querySelector(".si").className="si done";q.querySelector(".si").textContent="✓";await sleep(220);}
   $("#wt").textContent="program-monitor — reel.mp4 · playing";$("#mon").innerHTML=`<video id="vid" src="/api/runs/${R.id}/video" autoplay muted playsinline loop></video><div class="mtc" id="mtc2">00:00.00</div>`;
   const vid=$("#vid");const sync=()=>{if(!vid.isConnected)return;setPH(vid.currentTime);$("#mtc2").textContent=fmtT(vid.currentTime);requestAnimationFrame(sync)};sync();
   insp("Final cut",$("#rb").innerHTML);addInsp(`<div class="card"><h4>🔊 Playback</h4><button class="btn g" onclick="const v=document.querySelector('#vid');v.muted=!v.muted;this.textContent=v.muted?'Unmute':'Mute'">Unmute</button></div>`);

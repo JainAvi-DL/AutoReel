@@ -42,7 +42,10 @@ CREATE TABLE IF NOT EXISTS reels (
     status TEXT,              -- awaiting_approval | ready_for_upload | uploading | published | rejected | failed
     published_at REAL, post_url TEXT,
     views INTEGER, likes INTEGER, comments INTEGER, shares INTEGER, saves INTEGER,
-    metrics_updated REAL
+    metrics_updated REAL,
+    flags TEXT,               -- JSON list of quality warnings shown in the Approval queue
+    score REAL,               -- overall reel points (0-100) from the scorecard
+    scorecard TEXT            -- JSON: points per part (topic, research, script, visuals, pacing)
 );
 CREATE TABLE IF NOT EXISTS trends (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -69,6 +72,10 @@ def init():
         cols = {r["name"] for r in c.execute("PRAGMA table_info(stages)").fetchall()}
         if "steps" not in cols:
             c.execute("ALTER TABLE stages ADD COLUMN steps TEXT")
+        reel_cols = {r["name"] for r in c.execute("PRAGMA table_info(reels)").fetchall()}
+        for col, kind in (("flags", "TEXT"), ("score", "REAL"), ("scorecard", "TEXT")):
+            if col not in reel_cols:
+                c.execute(f"ALTER TABLE reels ADD COLUMN {col} {kind}")
         # A crash/restart leaves "running" rows behind; mark them so the UI is honest.
         c.execute("UPDATE runs SET status='failed', error='interrupted (server restarted)' WHERE status='running'")
         c.execute("UPDATE stages SET status='failed' WHERE status='running'")

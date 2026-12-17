@@ -99,7 +99,7 @@ def test_draft_records_provider_and_uses_requested_judge(monkeypatch):
     review = {"overall": 82, "verdict": "approve", "predicted_views": "1k", "fixes": []}
     seen = {}
 
-    def fake_write(ctx, topic, feedback=None, previous=None, provider=None):
+    def fake_write(ctx, topic, feedback=None, previous=None, provider=None, failover=None):
         seen["writer"] = provider
         return fake_script, provider
 

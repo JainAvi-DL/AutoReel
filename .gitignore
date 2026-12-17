@@ -25,6 +25,8 @@ test/
 # Local media (may be copyrighted)
 assets/music/*
 !assets/music/.gitkeep
+# Free asset library: downloaded by `python -m reelforge.library fetch` (start.bat does it)
+assets/library/
 
 # Editor / OS / tooling
 .claude/

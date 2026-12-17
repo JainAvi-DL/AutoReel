@@ -42,7 +42,42 @@ def _run_detail(run_id: int) -> dict | None:
     run["stages"] = sorted(stages, key=lambda s: order.get(s["stage"], 99))
     run["logs"] = db.q("SELECT ts, level, stage, msg FROM logs WHERE run_id=? ORDER BY id", (run_id,))
     run["reel"] = db.q1("SELECT * FROM reels WHERE run_id=?", (run_id,))
+    run["decisions"] = _decisions(run_id)
     return run
+
+
+def _decisions(run_id: int) -> dict:
+    path = config.OUTPUT / f"run_{run_id:04d}" / "decisions.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"records": [], "scorecard": {}}
+    except (OSError, ValueError):
+        return {"records": [], "scorecard": {}}
+
+
+@app.get("/api/runs/{run_id}/decisions")
+def run_decisions(run_id: int):
+    return _decisions(run_id)
+
+
+@app.get("/api/library")
+def asset_library():
+    """Free asset library status, style packs and motion presets (Settings and Studio)."""
+    from . import library, styles
+
+    return {"status": library.status(), "packs": styles.summary(), "motion": styles.MOTION,
+            "fonts_css": "/api/library/fonts/fonts.css" if library.fonts_css_uri() else None}
+
+
+@app.get("/api/library/fonts/{name:path}")
+def library_font(name: str):
+    """Serve fonts.css and the font files (for the Studio preview). Nothing outside the fonts folder."""
+    from . import library
+
+    root = (library.LIBRARY / "fonts").resolve()
+    path = (root / name).resolve()
+    if root not in path.parents or not path.is_file() or path.suffix not in (".css", ".woff2"):
+        raise HTTPException(404)
+    return FileResponse(path, media_type="text/css" if path.suffix == ".css" else "font/woff2")
 
 
 @app.get("/api/state")

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from .. import llm
+from .. import factcheck, llm
 from .script import full_narration
 
 META_SCHEMA = {
@@ -37,25 +37,44 @@ def run(ctx, topic: dict, script: dict, insights: dict) -> dict:
     ch = ctx.cfg["channel"]
 
     def fallback():
-        words = [w for w in re.findall(r"[A-Za-z]{4,}", topic["topic"])][:4]
+        # Topic words without filler ("uses", "every", "day"), so tags name the subject.
+        words = list(dict.fromkeys(factcheck.terms(topic["topic"])))[:4]
         return {"title": topic["topic"][:60],
                 "caption": f"{script['hook']}\n\n{script['scenes'][0]['narration']}\n\nDid you know this? Tell me in the comments 👇",
-                "hashtags": {"broad": ["reels", "viral", "explore", "trending", "facts"],
-                             "niche": ["sciencefacts", "techfacts", "didyouknow", "mindblown", "learnontiktok"],
+                "hashtags": {"broad": ["reels", "explore", "facts", "learn"],
+                             "niche": ["sciencefacts", "techfacts", "didyouknow", "mindblown", "learnsomethingnew"],
                              "trending": words},
                 "keywords": words}
 
     for s in ("Title", "Caption & keywords", "Hashtag mix"):
         ctx.step(s, "running", "writing…")
-    data, src = llm.ask_json(
-        system=("You are an Instagram growth specialist. You write captions that boost watch-time and comments, "
-                "and pick hashtags in a 3-tier mix (broad reach, niche community, trending/topic-specific). "
-                "Instagram search is keyword-driven now, so put keywords naturally in the caption."),
-        prompt=(f"Topic: {topic['topic']}\nNiche: {ch['niche']}\nAudience: {ch['audience']}\n"
-                f"Script: {full_narration(script)}\n\n"
-                "Write the title, caption (<= 600 chars, emojis welcome, end with a question), and hashtags: "
-                "4 broad, 5 niche, 3-5 trending/topic. No banned or spammy tags."),
-        schema=META_SCHEMA, fallback=fallback)
+    system = ("You are an Instagram growth specialist. You write captions that boost watch-time and comments, "
+              "and pick hashtags in a 3-tier mix (broad reach, niche community, trending/topic-specific). "
+              "Instagram search is keyword-driven now, so put keywords naturally in the caption. "
+              "Use only the numbers, years and currencies that the script uses, written the same way. "
+              "The channel did not run any test or study: never write 'we tested', 'our research' or "
+              "'I checked'; say who did it.")
+    prompt = (f"Topic: {topic['topic']}\nNiche: {ch['niche']}\nAudience: {ch['audience']}\n"
+              f"Script: {full_narration(script)}\n\n"
+              "Write the title, caption (<= 600 chars, emojis welcome, end with a question), and hashtags: "
+              "4 broad, 5 niche, 3-5 trending/topic. No banned or spammy tags.")
+    data, src = llm.ask_json(system=system, prompt=prompt, schema=META_SCHEMA, fallback=fallback)
+    problems = caption_problems(data, topic, script)
+    if problems and src != "offline":
+        # One rewrite with the exact problems; run 20's caption said "We tested" and "2014".
+        ctx.log(f"Caption check: {problems[0][:160]}; asking for a corrected caption", "warn")
+        fixed, src2 = llm.ask_json(
+            system=system, schema=META_SCHEMA, fallback=lambda: data,
+            prompt=prompt + "\n\nYour last caption had these problems; fix them:\n- " + "\n- ".join(problems)
+            + f"\nLast caption: {data['caption']}")
+        if src2 != "offline":
+            again = caption_problems(fixed, topic, script)
+            if len(again) < len(problems):
+                data, problems = fixed, again
+    if problems:
+        ctx.log(f"Caption check: still {len(problems)} problem(s): {problems[0][:160]}", "warn")
+    else:
+        ctx.log("Caption check: numbers, years and wording match the script and research")
 
     tags = []
     for tier in ("trending", "niche", "broad"):
@@ -71,5 +90,28 @@ def run(ctx, topic: dict, script: dict, insights: dict) -> dict:
     ctx.step("Best posting time", "done", ", ".join(f"{h}:00" for h in best[:3]))
     ctx.log(f"Title: {data['title']} · {len(tags)} hashtags via {src}")
     return {"title": data["title"], "caption": data["caption"], "hashtags": tags,
-            "keywords": data["keywords"], "best_post_hours": best, "source": src,
+            "keywords": data["keywords"], "best_post_hours": best, "source": src, "problems": problems,
             "full_caption": f"{data['caption']}\n.\n.\n{' '.join(tags)}"}
+
+
+def caption_problems(data: dict, topic: dict, script: dict) -> list[str]:
+    """The script's fact checks applied to the title and caption. The caption may round
+    ("over 300 cars" for 335), so plain counts are judged with their qualifiers; the
+    script itself also counts as evidence, as it was already checked."""
+    from .. import scoring
+
+    labelled = [("title", data.get("title", "")), ("caption", data.get("caption", ""))]
+    evidence_topic = {**topic, "research": {**(topic.get("research") or {}),
+                                            "facts": list((topic.get("research") or {}).get("facts") or [])
+                                            + [{"text": t} for _, t in scoring.script_texts(script)]}}
+    return scoring.claim_problems(labelled, evidence_topic)
+
+
+def add_credits(meta: dict, credits: list[str]) -> dict:
+    """Append credit lines (needed only for CC BY assets such as the animated emoji)."""
+    lines = [c for c in dict.fromkeys(credits) if c and c not in meta.get("caption", "")]
+    if not lines:
+        return meta
+    caption = meta["caption"].rstrip() + "\n\n" + "\n".join(lines)
+    return {**meta, "caption": caption, "credits": lines,
+            "full_caption": f"{caption}\n.\n.\n{' '.join(meta.get('hashtags', []))}"}

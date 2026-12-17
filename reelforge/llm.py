@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -111,7 +112,7 @@ def _get_client(provider: str):
             key = config.env("GEMINI_API_KEY") or config.env("GOOGLE_API_KEY")
             if not key:
                 _client_errs[provider] = "no credentials (set GEMINI_API_KEY in .env)"
-                log.warning("Gemini unavailable, using offline templates: %s", _client_errs[provider])
+                log.warning("Gemini unavailable (%s); other providers will be used", _client_errs[provider])
                 return None
             from google import genai
 
@@ -123,7 +124,7 @@ def _get_client(provider: str):
                 _client_errs[provider] = (
                     "no credentials (set ANTHROPIC_API_KEY in .env, or run `ant auth login`)"
                 )
-                log.warning("Claude unavailable, using offline templates: %s", _client_errs[provider])
+                log.warning("Claude unavailable (%s); other providers will be used", _client_errs[provider])
                 return None
             import anthropic
 
@@ -135,7 +136,7 @@ def _get_client(provider: str):
             return client
     except Exception as e:
         _client_errs[provider] = f"{type(e).__name__}: {e}"
-        log.warning("%s unavailable, using offline templates: %s", provider, _client_errs[provider])
+        log.warning("%s unavailable (%s); other providers will be used", provider, _client_errs[provider])
     return None
 
 
@@ -333,16 +334,37 @@ def _gemini_json(client, system: str, prompt: str, schema: dict, max_tokens: int
     return data
 
 
+OLLAMA_DEFAULT_CTX = 8192
+OLLAMA_DEFAULT_MAX_TOKENS = 2048
+
+
+class OllamaError(RuntimeError):
+    """An Ollama HTTP error that keeps the server's own message (e.g. out of memory)."""
+
+    def __init__(self, status_code: int | None, body: str):
+        try:
+            detail = json.loads(body).get("error") or body
+        except Exception:
+            detail = body
+        detail = str(detail).strip()[:400] or "no details"
+        hint = ""
+        if "memory" in detail.lower():
+            hint = (" Hint: lower llm.ollama.num_ctx, close other apps, or use a smaller model.")
+        super().__init__(f"Ollama HTTP {status_code}: {detail}.{hint}")
+        self.status_code = status_code
+
+
 def _ollama_json(client, system: str, prompt: str, schema: dict, max_tokens: int) -> dict:
     import requests
 
     model = _model("ollama")
     installed = client.get("models", [])
     if not installed:
-        raise RuntimeError("No Ollama models installed. Run: ollama pull llama3.1:8b")
+        raise RuntimeError("No Ollama models installed. Run: ollama pull qwen3.5:4b")
     if not _ollama_model_installed(model, installed):
         raise RuntimeError(f"Ollama model '{model}' not found. Run: ollama pull {model}")
 
+    ocfg = _ollama_cfg()
     payload = {
         "model": model,
         "messages": [
@@ -351,22 +373,36 @@ def _ollama_json(client, system: str, prompt: str, schema: dict, max_tokens: int
         ],
         "stream": False,
         "format": schema,
-        "options": {"temperature": 0.4, "num_predict": min(max_tokens, 4096)},
+        # num_ctx: without it Ollama may reserve the model's full context (262k tokens for
+        # Qwen 3.5), which runs a 16 GB laptop out of memory. ReelForge prompts need ~3k.
+        # num_predict caps the answer: at ~8 tokens/s on a laptop CPU, 2048 tokens fit inside
+        # the 300 s timeout, so a model that rambles fails fast instead of hanging 5 minutes.
+        "options": {"temperature": 0.4,
+                    "num_predict": min(max_tokens, int(ocfg.get("max_tokens", OLLAMA_DEFAULT_MAX_TOKENS))),
+                    "num_ctx": max(2048, int(ocfg.get("num_ctx", OLLAMA_DEFAULT_CTX)))},
+        # Thinking models (Qwen 3.x, DeepSeek-R1) otherwise write long hidden reasoning first.
+        "think": bool(ocfg.get("think", False)),
     }
-    timeout = int(_ollama_cfg().get("timeout_seconds", 300))
-    try:
-        resp = requests.post(f"{client['host']}/api/chat", json=payload, timeout=timeout)
-        resp.raise_for_status()
-    except requests.HTTPError as e:
-        # Older Ollama versions do not accept a JSON schema in `format`.
-        if e.response is None or e.response.status_code != 400:
-            raise
-        payload["format"] = "json"
-        payload["messages"][1]["content"] += (
-            "\n\nReturn JSON that matches this schema:\n" + json.dumps(schema)
-        )
-        resp = requests.post(f"{client['host']}/api/chat", json=payload, timeout=timeout)
-        resp.raise_for_status()
+    timeout = int(ocfg.get("timeout_seconds", 300))
+    for attempt in range(3):
+        try:
+            resp = requests.post(f"{client['host']}/api/chat", json=payload, timeout=timeout)
+            resp.raise_for_status()
+            break
+        except requests.HTTPError as e:
+            status = e.response.status_code if e.response is not None else None
+            body = (e.response.text if e.response is not None else "") or ""
+            if status == 400 and attempt < 2 and "think" in body.lower() and "think" in payload:
+                payload.pop("think")  # this model has no thinking switch
+                continue
+            if status == 400 and attempt < 2 and payload["format"] != "json":
+                # Older Ollama versions do not accept a JSON schema in `format`.
+                payload["format"] = "json"
+                payload["messages"][1]["content"] += (
+                    "\n\nReturn JSON that matches this schema:\n" + json.dumps(schema)
+                )
+                continue
+            raise OllamaError(status, body) from None
 
     text = (resp.json().get("message") or {}).get("content", "")
     if not text:
@@ -376,47 +412,88 @@ def _ollama_json(client, system: str, prompt: str, schema: dict, max_tokens: int
     return data
 
 
-def ask_json(system: str, prompt: str, schema: dict, fallback: Callable[[], dict],
-             max_tokens: int = 16000, provider: str | None = None) -> tuple[dict, str]:
-    """Return ``(data, source)`` where source is claude, gemini, ollama or offline.
+FAILOVER_ORDER = ("anthropic", "gemini", "ollama")
+RETRY_DELAY_SECONDS = 4  # one short wait for "503 high demand" before giving up on a provider
 
-    ``provider`` optionally forces a provider for model-vs-model contests.
-    """
-    provider = provider or _provider()
-    if provider == "none":
-        return fallback(), "offline"
 
+def _failover_enabled() -> bool:
+    return bool(config.load().get("llm", {}).get("failover", True))
+
+
+def _call(provider: str, client, system: str, prompt: str, schema: dict, max_tokens: int) -> dict:
+    if provider == "gemini":
+        return _gemini_json(client, system, prompt, schema, max_tokens)
+    if provider == "ollama":
+        return _ollama_json(client, system, prompt, schema, max_tokens)
+    return _anthropic_json(client, system, prompt, schema, max_tokens)
+
+
+def _attempt(provider: str, system: str, prompt: str, schema: dict,
+             max_tokens: int) -> tuple[dict | None, str | None]:
+    """Try one provider. Returns ``(data, None)`` or ``(None, reason it failed)``."""
     client = _get_client(provider)
     if client is None:
-        return fallback(), "offline"
-
+        return None, _client_errs.get(provider, "unavailable")
     model = _model(provider)
     if (provider, model) in _unusable_models:
         # Already known to fail; don't send dozens of doomed requests.
-        return fallback(), "offline"
+        return None, f"model '{model}' {_unusable_models[(provider, model)]}"
+    for attempt in range(2):
+        try:
+            return _call(provider, client, system, prompt, schema, max_tokens), None
+        except Exception as e:
+            status_code = (getattr(e, "status_code", None) or getattr(e, "code", None)
+                           or getattr(getattr(e, "response", None), "status_code", None))
+            msg = str(e)
+            no_quota = status_code == 429 and "limit: 0" in msg
+            if status_code == 404 or no_quota:
+                reason = ("is retired or unavailable for your account" if status_code == 404
+                          else "has no free-tier quota for your account")
+                _unusable_models[(provider, model)] = reason
+                log.error("%s model '%s' %s. Pick another model in Settings > Model (or restart).",
+                          provider, model, reason)
+                return None, f"model '{model}' {reason}"
+            if status_code in (401, 403) or type(e).__name__ in ("AuthenticationError", "PermissionDenied"):
+                _clients.pop(provider, None)
+                _client_errs[provider] = f"authentication failed: {e}"[:500]
+                log.error("%s authentication failed", provider)
+                return None, "authentication failed"
+            busy = status_code in (500, 502, 503, 504) or "UNAVAILABLE" in msg
+            if attempt == 0 and busy and provider != "ollama":
+                log.warning("%s is busy (%s); retrying once in %ss", provider,
+                            status_code or "unavailable", RETRY_DELAY_SECONDS)
+                time.sleep(RETRY_DELAY_SECONDS)
+                continue
+            log.error("%s request failed (%s): %s", provider, type(e).__name__, msg[:500])
+            return None, f"{type(e).__name__} {status_code or ''}".strip()
+    return None, "failed"
 
-    try:
-        if provider == "gemini":
-            return _gemini_json(client, system, prompt, schema, max_tokens), "gemini"
-        if provider == "ollama":
-            return _ollama_json(client, system, prompt, schema, max_tokens), "ollama"
-        return _anthropic_json(client, system, prompt, schema, max_tokens), "claude"
-    except Exception as e:
-        status_code = (getattr(e, "status_code", None) or getattr(e, "code", None)
-                       or getattr(getattr(e, "response", None), "status_code", None))
-        msg = str(e)
-        no_quota = status_code == 429 and "limit: 0" in msg
-        if status_code == 404 or no_quota:
-            reason = ("is retired or unavailable for your account" if status_code == 404
-                      else "has no free-tier quota for your account")
-            _unusable_models[(provider, model)] = reason
-            log.error("%s model '%s' %s. Using offline templates until you pick another model "
-                      "in Settings > Model (or restart).", provider, model, reason)
-            return fallback(), "offline"
-        if status_code in (401, 403) or type(e).__name__ in ("AuthenticationError", "PermissionDenied"):
-            _clients.pop(provider, None)
-            _client_errs[provider] = f"authentication failed: {e}"[:500]
-            log.error("%s authentication failed; switching to offline mode", provider)
-        else:
-            log.error("%s request failed (%s): %s", provider, type(e).__name__, str(e)[:500])
+
+def ask_json(system: str, prompt: str, schema: dict, fallback: Callable[[], dict],
+             max_tokens: int = 16000, provider: str | None = None,
+             failover: bool | None = None) -> tuple[dict, str]:
+    """Return ``(data, source)`` where source is claude, gemini, ollama or offline.
+
+    ``provider`` optionally forces a provider (contests, a fixed critic). When the chosen
+    provider fails (busy, quota, network down), the request moves to the next available
+    provider in ``FAILOVER_ORDER`` before falling back to offline templates. Contests pass
+    ``failover=False`` so a "gemini" draft really comes from Gemini.
+    """
+    primary = provider or _provider()
+    if primary == "none":
         return fallback(), "offline"
+    if failover is None:
+        failover = _failover_enabled()
+    order = [primary] + ([p for p in FAILOVER_ORDER if p != primary] if failover else [])
+    first_error = None
+    for i, current in enumerate(order):
+        if i > 0 and not available(current):
+            continue
+        if i > 0:
+            log.warning("%s failed (%s); using %s for this request instead",
+                        primary, first_error, current)
+        data, error = _attempt(current, system, prompt, schema, max_tokens)
+        if data is not None:
+            return data, ("claude" if current == "anthropic" else current)
+        first_error = first_error or error
+    return fallback(), "offline"

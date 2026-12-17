@@ -92,6 +92,9 @@ tr:hover td{background:#141821}
 input,textarea,select{width:100%;background:#0d1016;border:1px solid var(--line2);color:var(--text);border-radius:9px;padding:8px 10px;font:inherit}
 textarea{resize:vertical;min-height:110px}
 label{display:block;font-size:12px;color:var(--text2);margin:10px 0 4px}
+.info{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;margin-left:6px;border:1px solid var(--text2);border-radius:50%;font:italic 700 10px/1 Georgia,serif;color:var(--text2);cursor:help;vertical-align:middle;user-select:none}
+.info:hover,.info:focus{color:#fff;border-color:#fff;outline:none}
+#tip{position:fixed;display:none;z-index:9999;max-width:260px;padding:8px 10px;background:#1c1f2b;color:#e8eaf0;border:1px solid var(--line);border-radius:8px;font-size:12px;line-height:1.45;box-shadow:0 6px 20px rgba(0,0,0,.45);pointer-events:none}
 .queue{grid-template-columns:repeat(auto-fill,minmax(560px,1fr))}
 .qcard{display:grid;grid-template-columns:230px 1fr;gap:18px}
 video{width:100%;border-radius:12px;background:#000;aspect-ratio:9/16;object-fit:cover}
@@ -113,6 +116,8 @@ video{width:100%;border-radius:12px;background:#000;aspect-ratio:9/16;object-fit
 .badge.done,.badge.published{color:#6fdc80;border-color:#1d4a26;background:#0d1f11}
 .badge.awaiting_approval,.badge.waiting,.badge.ready_for_upload{color:#bcb2ff;border-color:#3b3470;background:#17142b}
 .badge.failed,.badge.rejected{color:var(--bad);border-color:#5a2c2f;background:#241113}
+.dec{border-top:1px solid var(--line);padding:8px 0}.dec summary{cursor:pointer;list-style:none;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}.dec summary::-webkit-details-marker{display:none}.dec .st{font-size:11px;text-transform:uppercase;letter-spacing:1px;color:var(--text2);min-width:62px}.dec table{width:100%;margin-top:8px;font-size:12px}.dec td{padding:4px 6px;vertical-align:top;border-top:1px solid var(--line)}.dec .ok{color:var(--good)}.dec .no{color:var(--bad)}.dec .fm{color:var(--text2);font-family:Consolas,monospace;font-size:11px}.scorechip{display:inline-block;margin:0 0 8px;padding:3px 10px;border-radius:999px;border:1px solid var(--line);font-size:12px}
+.flags{margin:0 0 8px}.flag{font-size:12px;color:#ffd37a;background:#2a2110;border:1px solid #5a4516;border-radius:8px;padding:6px 9px;margin:4px 0}
 .kpis.compact{grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
 .kpis.compact .card{padding:12px 14px}.kpis.compact .v{font-size:21px}
 .board-wrap{overflow-x:auto;padding:4px 2px 10px}
@@ -211,6 +216,8 @@ video{width:100%;border-radius:12px;background:#000;aspect-ratio:9/16;object-fit
       </div>
       <div class="board-wrap"><div class="board" id="board"></div></div>
       <div class="scards" id="scards"></div>
+      <div class="card" style="margin-top:14px"><h3 style="cursor:pointer;margin:0" onclick="this.nextElementSibling.hidden=!this.nextElementSibling.hidden">Decisions &amp; points ▾</h3>
+        <div id="decisions" style="margin-top:12px"></div></div>
       <div class="card" style="margin-top:14px"><h3 style="cursor:pointer;margin:0" onclick="this.nextElementSibling.hidden=!this.nextElementSibling.hidden">Full run log ▾</h3>
         <div class="logs" id="logs" hidden style="margin-top:12px"></div></div>
     </section>
@@ -240,6 +247,7 @@ video{width:100%;border-radius:12px;background:#000;aspect-ratio:9/16;object-fit
     <!-- SETTINGS -->
     <section class="view" id="v-settings">
       <div class="grid settings" id="settings"></div>
+      <div class="card" style="margin-top:16px" id="libcard"><h3>Free asset library</h3><div class="muted">Loading…</div></div>
       <div class="row" style="margin-top:16px">
         <button class="btn primary" id="savecfg">Save settings</button>
         <button class="btn" id="loginbtn">Open Instagram login window</button>
@@ -313,7 +321,7 @@ function setRun(r){
   renderAll();
 }
 const stageOf=n=>run?.stages.find(s=>s.stage===n)||{stage:n,status:"pending",steps:[]};
-function renderAll(){renderRunbar();renderBoard();(S?.stages||Object.keys(META)).forEach(renderCard);}
+function renderAll(){renderRunbar();renderBoard();(S?.stages||Object.keys(META)).forEach(renderCard);renderDecisions();}
 
 function renderRunbar(){
   if(!run){$("#runstatus").textContent="no runs";return;}
@@ -339,10 +347,29 @@ function renderBoard(){
   $$(".sbox").forEach(b=>b.onclick=()=>{const n=b.dataset.s;focus=n;ui[n]={...(ui[n]||{tab:"out"}),open:true};renderCard(n);renderBoard();$("#card-"+n)?.scrollIntoView({behavior:"smooth",block:"start"});});
 }
 
+/* ---------- decisions & points ---------- */
+function formula(o){if(!o.breakdown||!o.breakdown.length)return (+o.points).toFixed(1);
+  return (+o.points).toFixed(1)+" = "+o.breakdown.map(b=>`${b.criterion} ${b.value}${b.weight!==1?"×"+b.weight:""}`).join(" + ");}
+function renderDecisions(){
+  const box=$("#decisions");if(!box)return;
+  const d=run?.decisions||{records:[],scorecard:{}},card=d.scorecard||{},parts=card.parts||{};
+  const head=card.overall!=null?`<div class="row" style="align-items:flex-end;gap:22px"><div><div class="score" style="color:${card.overall>=75?"var(--good)":card.overall>=60?"var(--warn)":"var(--bad)"}">${card.overall}</div><div class="muted">reel score / 100</div></div>
+      <div class="muted" style="font-size:12px">weakest part: <b>${esc(card.weakest||"–")}</b> · improve this first</div></div>
+      <div style="margin-top:10px">${bars(Object.fromEntries(Object.entries(parts).map(([k,p])=>[k,Math.round(p.points)])))}</div>
+      ${Object.entries(parts).map(([k,p])=>`<div class="muted" style="font-size:12px">${esc(k)}: ${esc(p.why||"")}</div>`).join("")}`
+    :`<div class="muted">${Object.keys(parts).length?"Scorecard so far: "+Object.entries(parts).map(([k,p])=>`${esc(k)} ${p.points}`).join(" · "):"The reel scorecard appears when the run finishes."}</div>`;
+  const recs=(d.records||[]).map(r=>{const ch=r.options.filter(o=>o.status==="chosen");
+    const top=ch.length?ch.map(o=>`<b>${esc(o.name)}</b> ${o.points}`).join(", "):"<span class='no'>nothing chosen</span>";
+    return `<details class="dec"><summary><span class="st">${esc(r.stage)}</span><span>${esc(r.subject)}: ${top}${r.margin!=null?` <span class="muted">(+${r.margin} over next)</span>`:""}</span><span class="muted" style="font-size:12px">rule: ${esc(r.rule)}</span></summary>
+      <table>${r.options.map(o=>`<tr><td class="${o.status==="chosen"?"ok":o.status==="rejected"?"no":"muted"}">${o.status==="chosen"?"✓":o.status==="rejected"?"✗":"·"}</td><td><b>${esc(o.name)}</b><div class="fm">${esc(formula(o))}</div></td><td class="muted">${esc(o.why||"")}</td></tr>`).join("")}</table>
+      ${r.note?`<div class="muted" style="font-size:12px;margin-top:4px">note: ${esc(r.note)}</div>`:""}</details>`}).join("");
+  box.innerHTML=head+`<h3 style="margin-top:14px">Every decision (${(d.records||[]).length})</h3>`+(recs||`<div class="muted">No decisions recorded for this run.</div>`);
+}
+
 /* ---------- per-stage cards ---------- */
 function bars(obj){return Object.entries(obj).map(([k,v])=>`<div class="bar"><span>${esc(k.replace(/_/g," "))}</span><div class="tr"><div class="fl" style="width:${v}%;background:${v>=75?"var(--good)":v>=55?"var(--blue)":"var(--warn)"}"></div></div><span class="num">${v}</span></div>`).join("")}
 const R={
-  trends:o=>`<div class="cols2"><div><h3>Chosen topics</h3>${o.topics.map((t,i)=>`<div class="scene"><div class="n">${i+1}</div><div><b>${esc(t.topic)}</b> <span class="tag">${esc(t.category)}</span><div>${esc(t.angle)}</div><div class="muted" style="font-size:12px">trend ${t.trend_strength} · niche fit ${t.niche_fit} · ${esc(t.why_now)}${t.research?`<div style="margin-top:4px">🔎 ${(t.research.sources||[]).map(s=>`<a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a>`).join(" · ")||"No sources found"} · ${(t.research.facts||[]).length} facts</div>`:""}</div></div></div>`).join("")}</div>
+  trends:o=>`<div class="cols2"><div><h3>Chosen topics</h3>${o.topics.map((t,i)=>`<div class="scene"><div class="n">${i+1}</div><div><b>${esc(t.topic)}</b> <span class="tag">${esc(t.category)}</span><div>${esc(t.angle)}</div><div class="muted" style="font-size:12px">trend ${t.trend_strength} · niche fit ${t.niche_fit} · ${esc(t.why_now)}${t.research?`<div style="margin-top:4px">🔎 ${(t.research.sources||[]).map(s=>`<a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a>`).join(" · ")||"No sources found"} · ${(t.research.facts||[]).length} facts${t.research.quality?` · <b>${esc(t.research.quality.level)}</b> research${(t.research.rejected||[]).length?` · ${(t.research.rejected||[]).length} unrelated page(s) rejected`:""}`:""}</div>`:""}</div></div></div>`).join("")}</div>
     <div><h3>Top live signals (${o.raw_count} total · picked by ${esc(o.source)})</h3><table>${(o.top_signals||[]).map(s=>`<tr><td><span class="tag">${esc(s.source)}</span></td><td>${esc(s.title)}</td><td class="muted">${s.score}</td></tr>`).join("")}</table></div></div>`,
   script:o=>{const s=o.winner;return `<dl class="kv"><dt>Winning topic</dt><dd><b>${esc(o.topic.topic)}</b></dd><dt>Hook style</dt><dd><span class="tag">${esc(s.hook_style)}</span></dd><dt>Drafts written</dt><dd>${o.drafts}</dd></dl>
     <div class="scene"><div class="n">0</div><div><b>HOOK · ${esc(s.hook_on_screen)}</b><div>${esc(s.hook)}</div></div></div>
@@ -401,6 +428,7 @@ function connect(){
   es.onmessage=e=>{const m=JSON.parse(e.data);const mine=run&&m.run_id===run.id;
     if(m.kind==="log"){ if(mine){run.logs.push(m);addLog(m);if(ui[m.stage]?.tab==="logs")renderCard(m.stage);} }
     else if(m.kind==="step"){ if(mine){stageOf(m.stage).steps=m.steps;renderBoard();} }
+    else if(m.kind==="decision"){ if(mine){run.decisions=run.decisions||{records:[],scorecard:{}};run.decisions.records.push(m.record);renderDecisions();} }
     else if(m.kind==="progress"){ if(mine){progress[m.stage]=m.pct;renderBoard();if(m.stage==="video")renderCard("video");} }
     else if(m.kind==="preview"){ if(mine){previewTs=Date.now();renderCard("video");} }
     else if(m.kind==="stage"){ if(mine){const s=stageOf(m.stage);s.status=m.status;
@@ -416,11 +444,17 @@ function connect(){
 /* ---------- actions ---------- */
 $("#runbtn").onclick=async()=>{const sw=window.open("/studio","reelforge-studio");try{const r=await api("/api/run",{method:"POST"});if(sw)sw.focus();toast("Run #"+r.run_id+" started");follow=true;run=null;show("overview");refresh()}catch(e){toast(e.message)}};
 
+function scoreChip(r){let c={};try{c=JSON.parse(r.scorecard||"{}")}catch(e){}
+  if(r.score==null)return "";const p=c.parts||{};
+  return `<div class="scorechip" title="${esc(Object.entries(p).map(([k,v])=>k+' '+v.points).join(' · '))}">Reel score <b>${r.score}</b>/100${c.weakest?` · weakest: ${esc(c.weakest)}`:""}</div>`;}
+function flagList(r){let f=[];try{f=JSON.parse(r.flags||"[]")}catch(e){}
+  return f.length?`<div class="flags">${f.map(x=>`<div class="flag">⚠ ${esc(x)}</div>`).join("")}</div>`:"";}
 async function loadQueue(){
   const rows=await api("/api/reels?status=awaiting_approval");
   $("#queue").innerHTML=rows.length?rows.map(r=>`<div class="card qcard"><video src="/api/media/${r.id}/video" controls playsinline poster="/api/media/${r.id}/thumb"></video>
     <div><div class="row"><b style="font-size:16px">${esc(r.title)}</b><span class="status"><span class="dot ${STATUSDOT[r.status]}"></span>${r.status.replaceAll("_"," ")}</span></div>
     <div class="muted" style="margin:4px 0 8px">Critic ${r.critic_score}/100 · predicted ${esc(r.predicted_views)} · ${r.duration}s · ${ago(r.created)}</div>
+    ${scoreChip(r)}${flagList(r)}
     <label>Caption</label><textarea id="cap-${r.id}">${esc(r.caption)}</textarea>
     <label>Hashtags</label><input id="tag-${r.id}" value="${esc(r.hashtags)}">
     <div class="row" style="margin-top:12px"><button class="btn good" onclick="approve(${r.id})">Approve</button><button class="btn bad" onclick="rejectReel(${r.id})">Reject</button>
@@ -433,6 +467,7 @@ async function loadReady(){
   $("#ready").innerHTML=all.length?all.map(r=>`<div class="card qcard"><video src="/api/media/${r.id}/video" controls playsinline poster="/api/media/${r.id}/thumb"></video>
     <div><div class="row"><b style="font-size:16px">${esc(r.title)}</b><span class="status"><span class="dot ${STATUSDOT[r.status]}"></span>${r.status.replaceAll("_"," ")}</span></div>
     <div class="muted" style="margin:4px 0 8px">Critic ${r.critic_score}/100 · predicted ${esc(r.predicted_views)} · ${r.duration}s · ${ago(r.created)}</div>
+    ${scoreChip(r)}${flagList(r)}
     <label>Caption</label><textarea id="ready-cap-${r.id}">${esc(r.caption)}</textarea>
     <label>Hashtags</label><input id="ready-tag-${r.id}" value="${esc(r.hashtags)}">
     ${r.status==="failed"?'<div class="muted" style="margin-top:8px;color:var(--bad)">Previous upload failed. Check the run logs, then retry.</div>':""}
@@ -501,24 +536,146 @@ const VOICES=[
 ];
 const FIELDS=[
  ["Channel",[["channel.niche","Niche"],["channel.audience","Audience"],["channel.tone","Tone"],["channel.language","Language"]]],
- ["Trends & script",[["trends.geo","Google Trends region (e.g. IN, US)"],["trends.ollama_web","Ollama web search for trends","b"],["trends.topics_per_run","Topics competing per run","n"],["script.target_seconds","Target reel length (s)","n"],["script.min_scenes","Minimum scenes","n"],["script.max_scenes","Maximum scenes","n"],["script.max_revisions","Max critic revisions","n"],["critic.min_score","Minimum critic score to render","n"]]],
- ["Video",[["video.fps","Frame rate","n"],["video.voice","Voice (type to filter)","voice"],["video.voice_rate","Voice speed (e.g. +0%)"],["video.voice_pitch","Voice pitch (e.g. +0Hz)"],["video.caption_mode","Captions",[["phrase","Phrase cards (recommended)"],["karaoke","Word-by-word karaoke"],["off","Off"]]],["video.theme","Theme",["auto","neon","sunset","ocean","forest","mono"]],["video.music_volume","Music volume (0-1)","n"]]],
- ["Scenes & rendering",[["video.width","Width","n"],["video.height","Height","n"],["video.crf","Quality CRF (lower = better/larger)","n"],["video.transition_seconds","Crossfade seconds","n"],["video.caption_words","Words per phrase caption","n"],["video.use_stock_video","Use Pexels video clips","b"],["video.generated_visuals","Generated diagrams/cards","b"],["video.robot_host","Show robot host","b"],["video.show_titles","Show scene titles","b"],["video.show_emoji","Show emoji","b"],["video.show_progress_bar","Show progress bar","b"]]],
- ["Publishing & schedule",[["upload.auto_publish","Auto-publish without approval","b"],["upload.headless","Hide browser while uploading","b"],["scheduler.enabled","Scheduler enabled","b"],["scheduler.every_hours","Run every N hours","n"],["scheduler.max_reels_per_day","Max reels per day","n"]]],
- ["Research",[["research.enabled","Browser research (no LLM key needed)","b"],["research.ollama_web","Use Ollama web search for research","b"],["research.max_sources_per_topic","Sources per topic","n"],["research.headless","Hide research browser","b"]]],
- ["Model",[["llm.provider","AI provider",["auto","ollama","gemini","anthropic"]],["llm.routing.script","Draft writer",["auto","ollama","gemini","anthropic"]],["llm.routing.critic","Critic / judge",["auto","ollama","gemini","anthropic"]],["llm.contest.enabled","Enable two-model script contest","b"],["llm.contest.judge","Contest judge",["auto","gemini","ollama","anthropic"]],["llm.ollama.enabled","Enable Ollama local fallback","b"],["llm.ollama.model","Ollama model","model"],["llm.ollama.host","Ollama URL"],["llm.gemini_model","Gemini model","model"],["llm.model","Claude model","model"],["llm.effort","Claude effort",["low","medium","high","xhigh"]]]],
+ ["Trends & script",[["trends.geo","Google Trends region (e.g. IN, US)"],["trends.ollama_web","Ollama web search for trends","b"],["trends.topics_per_run","Topics competing per run","n"],["script.target_seconds","Target reel length (s)","n"],["script.min_scenes","Minimum scenes","n"],["script.max_scenes","Maximum scenes","n"],["script.max_revisions","Max critic revisions","n"],["script.seamless_loop","Seamless loop ending (last line runs into the hook)","b"],["critic.min_score","Minimum critic score to render","n"]]],
+ ["Director & QA",[["director.enabled","Director reviews every reel (AI)","b"],["director.min_score","Director score for a rewrite (below = rewrite)","n"],["director.rewrite","Allow one rewrite with the director's notes","b"],["director.edit_review","Director checks the edit before rendering","b"],["director.provider","Director model",[["auto","Auto (active provider)"],["gemini","Gemini"],["ollama","Ollama"],["anthropic","Claude"]]]]],
+ ["Video",[["video.fps","Frame rate","n"],["video.voice","Voice (type to filter)","voice"],["video.voice_rate","Voice speed (e.g. +0%)"],["video.voice_pitch","Voice pitch (e.g. +0Hz)"],["video.caption_mode","Captions",[["phrase","Phrase cards (recommended)"],["karaoke","Word-by-word karaoke"],["off","Off"]]],["video.theme","Theme",["auto","neon","sunset","ocean","forest","mono"]],["video.music_volume","Music volume (0-1)","n"],["video.loudness_lufs","Final loudness (LUFS, 0 = off)","n"],["video.true_peak_db","Loudest peak allowed (dBTP)","n"],["video.render_workers","Browsers rendering at once (auto or a number)"],["video.gpu","Graphics chip for rendering",[["auto","Auto (only for 3D / 2.5D / GPU transitions)"],["on","Always"],["off","Never (software)"]]]]],
+ ["Scenes & rendering",[["video.width","Width","n"],["video.height","Height","n"],["video.crf","Quality CRF (lower = better/larger)","n"],["video.transition_seconds","Crossfade seconds","n"],["video.engine","Render engine",["html","pillow"]],["video.caption_words","Words per phrase caption","n"],["video.max_beat_seconds","Longest shot (seconds)","n"],["video.max_pause_seconds","Longest pause in the voice (seconds)","n"],["video.end_padding_seconds","Seconds after the last word","n"],["video.use_stock_video","Use Pexels video clips","b"],["video.generated_visuals","Generated diagrams/cards","b"],["video.robot_host","Show robot host","b"],["video.show_titles","Show scene titles","b"],["video.show_emoji","Show emoji","b"],["video.show_progress_bar","Show progress bar","b"]]],
+ ["Design & free media",[["design.style_pack","Style pack",[["auto","Auto (points decide)"],["neon-data","Neon Data"],["editorial-light","Editorial Light"],["paper-tutorial","Paper Tutorial"],["bold-kinetic","Bold Kinetic"],["desi-pop","Desi Pop"]]],["media.free_photos","Free photos as backgrounds (CC0 / public domain)","b"],["media.max_free_photos","Photo searches per reel","n"],["media.free_photo_seconds","Photo search time budget (seconds)","n"],["media.source_page","Show the trend's own web page in one scene","b"],["media.sfx","Sound effects (whoosh, pop, tick, ding)","b"],["media.sfx_volume","Sound effect volume (0-1)","n"],["media.animated_emoji","Animated emoji (adds a credit line)","b"],["design.gpu_transitions","GPU transitions (gl-transitions)","b"],["design.grain","Film grain (auto or 0-0.3)"],["design.light_leaks","Light leaks at scene changes","b"],["design.vignette","Vignette (darker corners)","b"],["design.presenter","Open Peeps presenter with lip-sync","b"],["design.models_3d","3D models (CC0, Poly Haven)","b"],["media.depth_photos","2.5D photo motion (depth parallax)","b"],["media.lottie","Lottie stickers from assets/lottie","b"],["media.max_stickers","Lottie stickers per reel","n"]]],
+ ["Visual planner",[["visuals.planner_enabled","Enable visual planner","b"],["visuals.supervisor_enabled","Validate visual data and rendering","b"],["visuals.use_manim","Use Manim for math scenes (if installed)","b"],["visuals.local_assets","Use local licensed assets","b"]]],
+ ["Publishing & schedule",[["upload.auto_publish","Auto-publish without approval","b"],["upload.headless","Hide browser while uploading","b"],["scheduler.enabled","Scheduler enabled","b"],["scheduler.every_hours","Run every N hours","n"],["scheduler.keep_awake","Keep the computer awake during a run","b"],["scheduler.max_reels_per_day","Max reels per day","n"]]],
+ ["Research",[["research.enabled","Browser research (no LLM key needed)","b"],["research.ollama_web","Use Ollama web search for research","b"],["research.max_sources_per_topic","Sources per topic","n"],["research.min_relevance","Minimum page relevance (0-1)","n"],["research.headless","Hide research browser","b"]]],
+ ["Model",[["llm.provider","AI provider",["auto","ollama","gemini","anthropic"]],["llm.routing.script","Draft writer",["auto","ollama","gemini","anthropic"]],["llm.routing.critic","Critic / judge",["auto","ollama","gemini","anthropic"]],["llm.contest.enabled","Enable two-model script contest","b"],["llm.contest.judge","Contest judge",["auto","gemini","ollama","anthropic"]],["llm.ollama.enabled","Enable Ollama local fallback","b"],["llm.ollama.model","Ollama model","model"],["llm.ollama.host","Ollama URL"],["llm.ollama.num_ctx","Ollama context size (tokens)","n"],["llm.ollama.think","Let the Ollama model think first (slower)","b"],["llm.ollama.max_tokens","Longest Ollama answer (tokens)","n"],["llm.failover","If a model fails, use the next one","b"],["llm.gemini_model","Gemini model","model"],["llm.model","Claude model","model"],["llm.effort","Claude effort",["low","medium","high","xhigh"]]]],
 ];
 const get=(o,p)=>p.split(".").reduce((a,k)=>a?.[k],o);
+// Hover help for each setting: what it does, and when to change it.
+const HELP={
+ "channel.niche":"The topic area of your channel. Used to pick trending topics and write scripts that fit your theme.",
+ "channel.audience":"Who the reels are for. The script writer adjusts vocabulary and examples to suit this audience.",
+ "channel.tone":"The voice and mood of the script, e.g. energetic, calm, funny.",
+ "channel.language":"Language the script and voice-over are written in. Make sure the chosen voice supports it.",
+ "trends.geo":"Country code used when looking up Google Trends (IN = India, US = United States). Decides which trending topics are found.",
+ "trends.ollama_web":"Lets the local Ollama model search the web to find fresh trending topics. Turn off if Ollama isn't set up.",
+ "trends.topics_per_run":"How many candidate topics are drafted and compared each run. Higher can give a better pick but uses more AI calls and time.",
+ "script.target_seconds":"Desired reel length in seconds. The script is written to fit this. Instagram Reels work well at 30 to 60 seconds.",
+ "script.min_scenes":"Fewest scenes (visual cuts) allowed in one reel.",
+ "script.max_scenes":"Most scenes allowed in one reel. More scenes means faster cuts and more visuals to render.",
+ "script.seamless_loop":"Off (recommended): the reel ends on a complete sentence. On: the last line is left unfinished (for example 'Kyuki sach toh ye hai ki...') so that it completes itself with the hook when Instagram replays the reel. That can raise rewatches, but on the first watch it sounds cut off, as in run 16.",
+ "script.max_revisions":"How many times the critic may send the script back for rewriting before the best version so far is used.",
+ "critic.min_score":"Score (0-100) a script must reach from the AI critic to be rendered. Higher means stricter quality, but more rewrites or skipped runs.",
+ "video.fps":"Frames per second of the video. 30 is standard and renders faster, 60 looks smoother but takes longer and makes bigger files.",
+ "video.voice":"The text-to-speech voice that reads the script. Type to filter the list.",
+ "video.voice_rate":"Speaking speed relative to normal. +10% is faster, -10% is slower. Format: +0%.",
+ "video.voice_pitch":"Voice pitch relative to normal. +5Hz is higher, -5Hz is lower. Format: +0Hz.",
+ "video.caption_mode":"How subtitles appear. Phrase cards show a few words at a time, karaoke highlights word by word, Off hides captions.",
+ "video.theme":"Colour scheme of generated backgrounds and cards. 'auto' picks one per reel.",
+ "video.music_volume":"Background music loudness from 0 (silent) to 1 (full). Keep it low, around 0.1, so the voice stays clear.",
+ "video.loudness_lufs":"How loud the finished reel is, in LUFS (loudness as people hear it). Instagram, TikTok and Shorts are usually around -14. Run 16 was -20.9, about 7 dB quieter, so viewers had to turn the volume up. 0 leaves the voice as recorded.",
+ "video.true_peak_db":"The loudest moment allowed after the loudness is raised. -1.5 leaves room so phone speakers and Instagram's re-encoding do not crackle.",
+ "video.width":"Video width in pixels. 1080 is the standard for Reels.",
+ "video.height":"Video height in pixels. 1920 (with width 1080) gives the vertical 9:16 Reels format.",
+ "video.crf":"Video quality. Lower numbers give better quality and bigger files (0 = best, 51 = worst). 18 to 23 is a good range.",
+ "video.engine":"html draws each frame in a hidden Chromium browser using HTML, CSS and GSAP animation (richer motion, real fonts, correct Hindi text). pillow is the older Python drawing engine; it is also used automatically if the browser render fails.",
+  "video.max_beat_seconds":"The longest time one picture stays on screen. Longer scenes are split into beats, and each beat changes the picture (second visual, jump-zoom, title off). 3-4 seconds suits short-form video. 0 turns beats off.",
+  "video.max_pause_seconds":"The voice engine pauses about 1 second after every sentence. Pauses longer than this are shortened. 0.3-0.4 sounds natural but tight. 0 keeps the original pauses.",
+  "video.end_padding_seconds":"How long the video continues after the last spoken word. Short tails (0.5-0.8 s) help the reel loop and avoid a dead ending.",
+  "video.transition_seconds":"Length of the smooth blend between one scene and the next. 0.25 is a quick, subtle fade. 0 gives hard cuts, and larger values make slower dissolves.",
+ "video.caption_words":"Maximum number of words shown together on screen in phrase captions. Fewer words are easier to read quickly.",
+ "video.use_stock_video":"Use real stock video clips from Pexels as backgrounds. Needs a Pexels API key. When off, generated visuals are used.",
+ "video.generated_visuals":"Draw diagrams, charts and info cards for scenes instead of plain backgrounds.",
+ "video.robot_host":"Show an animated robot presenter on screen.",
+ "video.show_titles":"Show each scene's headline text on the video.",
+ "video.show_emoji":"Show the scene's emoji on the video.",
+ "video.show_progress_bar":"Show a thin bar that fills as the reel plays.",
+ "design.style_pack":"The complete look of the HTML engine: fonts, colours, background, card and caption style, and which motion it prefers. Auto gives every pack points (topic fit 40%, variety against the last 3 reels 30%, language 15%, visual fit 15%) and logs the scores in Decisions & points. Pick one to use it for every reel.",
+ "media.free_photos":"When there is no Pexels key, search Openverse and NASA for photos that need no credit (CC0 and public domain only) and use them as scene backgrounds behind the cards. Photos that do not match the scene words are rejected; each pick is logged with its points.",
+ "media.max_free_photos":"How many scenes may search for a free photo. Each search takes about 1-2 seconds, so 4 adds under 10 seconds to a run. 0 turns photo search off.",
+ "media.free_photo_seconds":"The most time all photo searches together may take in one reel. When it runs out, the remaining scenes use the style pack's drawn background. A photo site that cannot be reached is skipped for 10 minutes instead of being retried for every scene.",
+ "media.source_page":"Take a screenshot of the trend's own page (for example the GitHub repo or Wikipedia article) and show it scrolling in a browser window, once per reel. Captcha, error and cookie-wall pages are refused.",
+ "media.sfx":"Mix short sounds under the voice: a whoosh on scene transitions, a pop when a card appears, ticks while a terminal types, a ding on the call to action. The sounds are generated by ReelForge, so they are free and need no credit.",
+ "media.sfx_volume":"Loudness of the sound effects compared with the voice (0-1). 0.3-0.4 is noticeable without covering words.",
+ "media.animated_emoji":"Use Google's animated Noto emoji (Lottie). Their licence is CC BY 4.0, so the caption gets a credit line. Off by default. Fetch them once with: python -m reelforge.library fetch --with-credit-assets",
+ "director.enabled":"The director is an AI reviewer above the writer, the critic and the visual and sound supervisors. It reviews the whole reel twice: the story after the critic picks the winner (does the hook's promise pay off, does every scene move one story forward, is it clear, fair and new for the channel), and the edit before rendering (what is on screen at every beat, transitions and sound). Its points are part of the reel score.",
+"director.min_score":"When the story review is below this, or the director says 'revise', the writer gets one rewrite with the director's notes.",
+"director.rewrite":"Allow that one rewrite. The rewrite replaces the original only if the director scores it higher AND it passes the critic and every blocking fact check; otherwise the original is kept.",
+"director.edit_review":"Before rendering, the director may ask for small changes: the words of a beat card, another visual the supervisor already approved, or fewer/more sound effects in a scene. Python checks each one (beat-card words must be spoken in that beat) before applying it.",
+"director.provider":"Which AI model the director uses. Auto uses the active provider (Gemini on this PC). One story review and one edit review add about 5-10 seconds per run.",
+"video.render_workers":"How many browsers draw frames at the same time. Each draws its own part of the reel, and the parts are joined without re-encoding. Measured on this laptop: 1 browser 14 frames/s, 3 browsers 26 frames/s. 'auto' uses 3 on 8+ CPU threads. Lower it to 1 or 2 if the PC runs out of memory (each browser uses about 300-500 MB).",
+"video.gpu":"Which chip draws the WebGL layers (3D models, 2.5D photos, GPU transitions). Auto uses the graphics chip (ANGLE / Direct3D 11) only for reels that have them, and keeps the proven software path for plain reels. If the chip gives no WebGL, ReelForge falls back to software by itself.",
+"design.gpu_transitions":"Shader transitions from the gl-transitions collection (MIT licence): glitch, film burn, page curl, ripple... Each style pack has two. The browser blends a picture of the old and the new scene, so these 0.7 s take about 3 times longer to render than normal frames.",
+"design.grain":"Film grain over the whole frame. auto = the style pack's amount (0.03-0.05). Type a number from 0 to 0.3 to force it; 0 turns it off. Grain is noise and noise is hard to compress: at 0.04 a 55 s reel is about 32 MB instead of 19 MB; at 0.08 expect 50 MB or more.",
+"design.light_leaks":"A soft coloured glow that sweeps across the frame at every scene change, like light leaking into an old film camera. The colours come from the style pack (cool, warm, hot, festive); Paper Tutorial has none.",
+"design.vignette":"Slightly darker corners, which pull the eye to the middle of the frame.",
+"design.presenter":"An Open Peeps character (CC0 by Pablo Stanley, no credit needed) that talks with the voice: its mouth opens on loud voice frames and it blinks every few seconds. The same topic always gets the same person; the clothes take the pack's accent colour. It replaces the robot host.",
+"design.models_3d":"When a scene names a thing that has a 3D model (TV, laptop, chip, clock, camera, megaphone, chess...), that scene can show the model turning on a card, once per reel. The models are CC0 from Poly Haven. Add your own CC0 .gltf/.glb files in assets/3d/manifest.json.",
+"media.depth_photos":"2.5D photo motion: an AI depth model (Depth Anything V2 Small, Apache-2.0, runs on the CPU in about 1 s per photo) works out what is near and far, so near things move more as the camera drifts. The drift is small, so flat pictures only shift gently. Turn it off if a photo ever looks warped.",
+"media.lottie":"Show your own Lottie animations as stickers when a scene's words match their tags. Put the .json files in assets/lottie and list them in assets/lottie/manifest.json with a licence and a source; files without both are ignored.",
+"media.max_stickers":"The most Lottie stickers in one reel (each file is used once).",
+"visuals.planner_enabled":"Let the AI decide which diagram or card type best fits each scene.",
+ "visuals.supervisor_enabled":"Check the planned visual data and the rendered result for errors, and fall back to a simpler visual if something is wrong.",
+ "visuals.use_manim":"Render maths and equation scenes with Manim for cleaner animation. Works only if Manim is installed.",
+ "visuals.local_assets":"Use your own licensed images and clips from the local assets folder when they match a scene.",
+ "upload.auto_publish":"Post to Instagram automatically with no human review. Leave off to approve every reel first.",
+ "upload.headless":"Run the upload browser in the background so no window appears. Turn off to watch the upload or fix login problems.",
+ "scheduler.enabled":"Run the pipeline automatically on a timer, without you pressing the button.",
+ "scheduler.every_hours":"Time between scheduled runs, in hours.",
+ "scheduler.max_reels_per_day":"Daily cap on reels created by the scheduler, so it won't over-post.",
+ "research.enabled":"Browse the web for facts about the topic before writing the script, so it is more accurate. No AI key needed.",
+ "research.ollama_web":"Use Ollama's web search for research instead of browser-only research.",
+ "research.min_relevance":"How clearly a page must be about the topic before its facts are used (0 to 1). 0.45 rejects pages that only share a word with the topic, such as \u201cOpen Source Judaism\u201d for an open-source funding story. Raise it for stricter research, lower it if too many pages are rejected.",
+  "research.max_sources_per_topic":"How many web pages are read per topic. More sources give better facts but slow the run.",
+ "research.headless":"Run the research browser in the background so no window appears.",
+ "llm.provider":"Which AI service writes the content. 'auto' picks whichever is available and configured.",
+ "llm.routing.script":"Which AI writes the first draft of the script. 'auto' uses the default provider.",
+ "llm.routing.critic":"Which AI reviews and scores the script. Using a different one from the writer gives a fairer review.",
+ "llm.contest.enabled":"Two AI models each write a script and a judge picks the better one. Better quality, but more AI calls.",
+ "llm.contest.judge":"Which AI picks the winner of the script contest.",
+ "llm.ollama.enabled":"Allow the local Ollama model as a backup when other providers fail or hit limits.",
+ "llm.ollama.model":"The local Ollama model to use. The list shows models installed on your machine.",
+ "llm.ollama.num_ctx":"How much text the local model holds in memory at once. ReelForge prompts need about 3,000 tokens, so 8192 is enough. Bigger values use more RAM: Qwen 3.5 asks for 262,144 by default, which ran out of memory on this laptop.",
+  "llm.ollama.think":"Thinking models (Qwen 3.x, DeepSeek-R1) can reason privately before answering. That made each script take over 3 minutes here, so it is off by default.",
+  "llm.ollama.max_tokens":"The most text the local model may write in one answer. A full script needs about 1,500 tokens. On a laptop CPU (~8 tokens per second) 2048 finishes inside the 5-minute timeout, so a model that rambles fails quickly instead of hanging.",
+  "llm.failover":"When a model is busy (Gemini 503), out of quota or offline, retry once, then send the same request to the next available model (Claude, Gemini, then Ollama) instead of using an offline template. Contest drafts never switch, so each draft really comes from its own model.",
+  "scheduler.keep_awake":"Stops Windows from sleeping or turning the screen off while a reel is being made or uploaded. A sleeping laptop pauses the render: run 14 slept for 72 minutes. Closing the lid still puts it to sleep.",
+  "llm.ollama.host":"Address of your Ollama server. The default is http://localhost:11434.",
+ "llm.gemini_model":"Which Google Gemini model to use. Flash and lite models are faster and cheaper, pro models are smarter.",
+ "llm.model":"Which Anthropic Claude model to use. Larger models write better but cost more.",
+ "llm.effort":"How much thinking Claude does per answer. Higher gives better results but is slower and costs more.",
+};
+const lbl=(p,l)=>`${esc(l)}${HELP[p]?`<span class="info" tabindex="0" role="note" aria-label="${esc(HELP[p])}" data-tip="${esc(HELP[p])}">i</span>`:""}`;
+(()=>{ // single floating tooltip, so it is never clipped by a card
+  const tip=document.createElement("div");tip.id="tip";document.body.appendChild(tip);
+  const show=el=>{tip.textContent=el.dataset.tip;tip.style.display="block";
+    const r=el.getBoundingClientRect(),w=tip.offsetWidth,h=tip.offsetHeight;
+    let x=Math.min(Math.max(8,r.left+r.width/2-w/2),innerWidth-w-8);
+    let y=r.top-h-8;if(y<8)y=r.bottom+8;
+    tip.style.left=x+"px";tip.style.top=y+"px"};
+  const hide=()=>{tip.style.display="none"};
+  document.addEventListener("mouseover",e=>{const i=e.target.closest?.(".info");if(i)show(i)});
+  document.addEventListener("mouseout",e=>{if(e.target.closest?.(".info"))hide()});
+  document.addEventListener("focusin",e=>{const i=e.target.closest?.(".info");if(i)show(i)});
+  document.addEventListener("focusout",hide);
+})();
 async function loadSettings(){const c=await api("/api/config");
   $("#settings").innerHTML=FIELDS.map(([g,fs])=>`<div class="card"><h3>${g}</h3>${fs.map(([p,l,t])=>{const v=get(c,p);
-    if(t==="b")return `<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-p="${p}" data-t="b" ${v?"checked":""} style="width:auto">${l}</label>`;
-    if(t==="voice")return `<label>${l}</label><input id="voice-filter" placeholder="Type to filter voices" oninput="filterVoice(this.value)" style="margin-bottom:6px"><select data-p="${p}" id="voice-select">${VOICES.map(([ov,ol])=>`<option value="${esc(ov)}" ${ov===v?"selected":""}>${esc(ol)}</option>`).join("")}</select>`;
-    if(t==="model")return `<label>${l}</label><select data-p="${p}"><option value="${esc(v)}">${esc(v)} · loading models…</option></select>`;
-    if(Array.isArray(t))return `<label>${l}</label><select data-p="${p}">${t.map(o=>{const [ov,ol]=Array.isArray(o)?o:[o,o];return `<option value="${esc(ov)}" ${ov===v?"selected":""}>${esc(ol)}</option>`}).join("")}</select>`;
-    return `<label>${l}</label><input data-p="${p}" data-t="${t||""}" value="${esc(v)}">`}).join("")}</div>`).join("");
+    if(t==="b")return `<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-p="${p}" data-t="b" ${v?"checked":""} style="width:auto">${lbl(p,l)}</label>`;
+    if(t==="voice")return `<label>${lbl(p,l)}</label><input id="voice-filter" placeholder="Type to filter voices" oninput="filterVoice(this.value)" style="margin-bottom:6px"><select data-p="${p}" id="voice-select">${VOICES.map(([ov,ol])=>`<option value="${esc(ov)}" ${ov===v?"selected":""}>${esc(ol)}</option>`).join("")}</select>`;
+    if(t==="model")return `<label>${lbl(p,l)}</label><select data-p="${p}"><option value="${esc(v)}">${esc(v)} · loading models…</option></select>`;
+    if(Array.isArray(t))return `<label>${lbl(p,l)}</label><select data-p="${p}">${t.map(o=>{const [ov,ol]=Array.isArray(o)?o:[o,o];return `<option value="${esc(ov)}" ${ov===v?"selected":""}>${esc(ol)}</option>`}).join("")}</select>`;
+    return `<label>${lbl(p,l)}</label><input data-p="${p}" data-t="${t||""}" value="${esc(v)}">`}).join("")}</div>`).join("");
   loadModelOptions("gemini","llm.gemini_model");
   loadModelOptions("anthropic","llm.model");
   loadModelOptions("ollama","llm.ollama.model");
+  loadLibrary();
+}
+async function loadLibrary(){
+  const box=$("#libcard");if(!box)return;
+  let L;try{L=await api("/api/library")}catch(e){box.innerHTML=`<h3>Free asset library</h3><div class="muted">Could not load the library status.</div>`;return}
+  const s=L.status||{};
+  const head=s.ready?`<div>${s.fonts} font families · ${s.icons} icons · world map ${s.maps?"✓":"✗"} · ${s.sfx} sound effects · ${s.size_mb} MB</div><div style="margin-top:4px">${s.gl_transitions||0} GPU transitions · presenter ${s.characters?"✓":"✗"} · ${s.models||0} 3D models · depth model ${s.depth?"✓":"✗"} · ${s.lottie||0} Lottie stickers${(s.gl_transitions&&s.characters&&s.models&&s.depth)?"":" · <b>missing extras:</b> run <code>.venv\\Scripts\\python -m reelforge.library extras</code>"}</div><div class="muted" style="margin-top:4px">3D models: Poly Haven (CC0) · Powered by <a href="https://polyhaven.com" target="_blank" rel="noopener">Poly Haven</a></div>`
+    :`<div><b>Not downloaded yet.</b> Run <code>.venv\\Scripts\\python -m reelforge.library fetch</code> once (start.bat does it for you).</div>`;
+  const credit=(s.needs_credit||[]).length?`<div class="muted" style="margin-top:4px">Needs a credit line when used: ${(s.needs_credit||[]).map(esc).join("; ")}</div>`:`<div class="muted" style="margin-top:4px">Everything here is free to use with no credit (OFL, Apache-2.0, MIT, ISC, public domain, or made by ReelForge).</div>`;
+  const packs=(L.packs||[]).map(p=>`<div class="scene"><div class="n" style="background:${esc(p.colors.accent)};color:#111">★</div><div><b>${esc(p.label)}</b> <span class="tag">${esc(p.id)}</span><div class="muted">${esc(p.mood)}</div><div style="font-size:12px">fonts: ${esc(p.fonts.head.split(",")[0])} / ${esc(p.fonts.body.split(",")[0])} · enter: ${p.enter.map(esc).join(", ")} · transitions: ${p.transition.map(esc).join(", ")} · emphasis: ${p.emphasis.map(esc).join(", ")}</div></div></div>`).join("");
+  box.innerHTML=`<h3>Free asset library</h3>${head}${credit}<h3 style="margin-top:12px">Style packs</h3>${packs}`;
 }
 function filterVoice(q){
   const sel=$("#voice-select");if(!sel)return;

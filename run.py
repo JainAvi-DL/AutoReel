@@ -9,6 +9,14 @@ import sys
 import time
 import webbrowser
 
+# Logs contain ✓ ✗ → · and Hindi text. A console window handles them, but redirected output
+# (start.bat > log.txt) would use the old Windows code page and raise encoding errors.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
 
 

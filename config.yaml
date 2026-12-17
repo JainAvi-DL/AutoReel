@@ -1,7 +1,7 @@
 channel:
   niche: tech, AI and mind-blowing science facts
   audience: curious 18-34 year olds in India and worldwide
-  language: English
+  language: Hindi
   tone: energetic, punchy, curiosity-driven
 trends:
   geo: IN
@@ -19,27 +19,82 @@ script:
   max_revisions: 2
   min_scenes: 5
   max_scenes: 8
+  seamless_loop: false
 critic:
   min_score: 65
+director:
+  enabled: true
+  min_score: 70
+  rewrite: true
+  edit_review: true
+  provider: auto
+scoring:
+  weights:
+    topic: 15
+    research: 15
+    script: 25
+    visuals: 20
+    pacing: 10
+    sound: 5
+    director: 10
+  flag_below: 60
 video:
+  engine: html
   width: 1080
   height: 1920
-  fps: 60
-  voice: en-IN-NeerjaNeural
+  fps: 30
+  voice: hi-IN-MadhurNeural
   voice_rate: +0%
   voice_pitch: +0Hz
   caption_mode: phrase
   use_stock_video: true
   music_volume: 0.12
+  loudness_lufs: -14
+  true_peak_db: -1.5
   theme: auto
   transition_seconds: 0.25
   crf: 19
+  render_workers: auto
+  gpu: auto
   caption_words: 6
+  max_beat_seconds: 4
+  max_pause_seconds: 0.35
+  end_padding_seconds: 0.7
   generated_visuals: true
   robot_host: true
   show_titles: true
   show_emoji: true
   show_progress_bar: true
+visuals:
+  planner_enabled: true
+  supervisor_enabled: true
+  use_manim: true
+  local_assets: true
+design:
+  style_pack: auto
+  packs:
+  - neon-data
+  - editorial-light
+  - paper-tutorial
+  - bold-kinetic
+  - desi-pop
+  gpu_transitions: true
+  grain: auto
+  light_leaks: true
+  vignette: true
+  presenter: true
+  models_3d: true
+media:
+  free_photos: true
+  max_free_photos: 4
+  free_photo_seconds: 30
+  source_page: true
+  sfx: true
+  sfx_volume: 0.35
+  animated_emoji: false
+  depth_photos: true
+  lottie: true
+  max_stickers: 3
 upload:
   auto_publish: false
   headless: false
@@ -48,27 +103,33 @@ scheduler:
   enabled: false
   every_hours: 8
   max_reels_per_day: 3
+  keep_awake: true
 research:
   enabled: true
   max_sources_per_topic: 5
+  min_relevance: 0.45
   headless: true
   ollama_web: true
 llm:
   provider: auto
+  failover: true
   gemini_model: gemini-3.1-flash-lite
   model: claude-opus-5-5
   effort: medium
   ollama:
     enabled: true
     host: http://127.0.0.1:11434
-    model: llama3.1:8b
+    model: qwen3.5:4b
     timeout_seconds: 300
+    num_ctx: 8192
+    think: false
+    max_tokens: 2048
   contest:
-    enabled: true
+    enabled: false
     providers:
     - gemini
     - ollama
-    judge: auto
+    judge: gemini
   routing:
-    script: ollama
-    critic: ollama
+    script: auto
+    critic: gemini

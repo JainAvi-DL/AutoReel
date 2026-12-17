@@ -12,3 +12,5 @@ edge-tts>=7.0
 pyttsx3>=2.90
 playwright>=1.48
 python-dotenv>=1.0
+onnxruntime>=1.20     # 2.5D photos: runs the Depth Anything V2 Small depth model on the CPU
+# Optional Manim backend: install with requirements-manim.txt
