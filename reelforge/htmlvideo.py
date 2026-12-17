@@ -96,7 +96,9 @@ def render_workers(nframes: int, setting="auto") -> int:
 
     if str(setting).strip().lower() in ("", "auto"):
         cores = os.cpu_count() or 2
-        wanted = 3 if cores >= 8 else 2 if cores >= 4 else 1
+        # Run 26's composition (900 frames, GPU transitions) on 12 threads: 3 browsers 23.0 frames/s,
+        # 5 browsers 28.1, 6 browsers 27.5 (with the AMD encoder); more than 5 only adds memory.
+        wanted = 5 if cores >= 12 else 3 if cores >= 8 else 2 if cores >= 4 else 1
     else:
         try:
             wanted = int(setting)
@@ -109,12 +111,56 @@ MAX_WORKERS = 6
 MIN_FRAMES_PER_WORKER = 150   # 5 s at 30 fps
 
 
-def _segment_encoder(out: Path, fps: int, crf: int) -> subprocess.Popen:
+def _codec_args(encoder: str, crf: int) -> list[str]:
+    """FFmpeg video codec options. ``crf`` (0-51, lower = better) maps to each encoder's quality."""
+    q = str(max(0, min(51, crf)))
+    if encoder == "amf":     # AMD graphics (Radeon, Ryzen APUs)
+        # AMF's constant QP makes bigger files than x264's CRF at the same number (run 26: 38.9 vs
+        # 25.8 MB), so it gets +2/+4: about the same size and look.
+        return ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp",
+                "-qp_i", str(min(51, crf + 2)), "-qp_p", str(min(51, crf + 4))]
+    if encoder == "nvenc":   # NVIDIA
+        return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "constqp", "-qp", q]
+    if encoder == "qsv":     # Intel Quick Sync
+        return ["-c:v", "h264_qsv", "-global_quality", q]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", q]
+
+
+_ENCODER_CACHE: dict[str, str] = {}
+HW_ENCODERS = ("amf", "nvenc", "qsv")
+
+
+def pick_encoder(setting: str = "auto") -> str:
+    """'cpu' (libx264) or a hardware encoder that works on this computer.
+
+    The browsers and the encoders share the CPU: measured on a Ryzen 5 7530U, 3 browsers gave
+    19.3 frames/s, 5 browsers 20.5 and 6 browsers 18.4, because x264 took the cores the browsers
+    needed. 'auto' tries the graphics chip's encoder once (a 0.3 s test clip) and remembers it.
+    """
+    setting = str(setting or "auto").strip().lower()
+    if setting in ("cpu", "x264", "libx264", "off"):
+        return "cpu"
+    names = [setting] if setting in HW_ENCODERS else list(HW_ENCODERS)
+    for name in names:
+        if name not in _ENCODER_CACHE:
+            cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                   "testsrc=size=1080x1920:rate=30", "-t", "0.3", "-pix_fmt", "yuv420p",
+                   *_codec_args(name, 20), "-f", "null", "-"]
+            try:
+                ok = subprocess.run(cmd, capture_output=True, timeout=20).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                ok = False
+            _ENCODER_CACHE[name] = name if ok else ""
+        if _ENCODER_CACHE[name]:
+            return name
+    return "cpu"
+
+
+def _segment_encoder(out: Path, fps: int, crf: int, encoder: str = "cpu") -> subprocess.Popen:
     """Video only: JPEG screenshots in, H.264 out. The segments are joined and the audio added later."""
     cmd = [FFMPEG, "-y", "-loglevel", "error", "-f", "image2pipe", "-framerate", str(fps),
-           "-c:v", "mjpeg", "-i", "-", "-an", "-c:v", "libx264", "-preset", "veryfast",
-           "-crf", str(max(0, min(51, crf))), "-pix_fmt", "yuv420p", "-r", str(fps), "-g", str(fps * 2),
-           str(out)]
+           "-c:v", "mjpeg", "-i", "-", "-an", *_codec_args(encoder, crf),
+           "-pix_fmt", "yuv420p", "-r", str(fps), "-g", str(fps * 2), str(out)]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
@@ -157,7 +203,7 @@ class _Shared:
         self.failure: BaseException | None = None
 
 
-def _render_range(k: int, comp: dict, frames: range, seg: Path, *, fps: int, crf: int, gpu: str,
+def _render_range(k: int, comp: dict, frames: range, seg: Path, *, fps: int, crf: int, gpu: str, encoder: str,
                   windows: list, thumb: Path | None, thumb_frame: int, preview: Path | None,
                   shared: _Shared, report: dict) -> None:
     """One browser draws ``frames`` and encodes them to ``seg``. Every frame comes from seek(t),
@@ -192,7 +238,7 @@ def _render_range(k: int, comp: dict, frames: range, seg: Path, *, fps: int, crf
                     raise HTMLRenderError("template error: " + errors[0][:300])
                 report.update({"info": info, "fonts": fonts, "models": loaded, "gpu": use_gpu})
                 cdp = page.context.new_cdp_session(page)
-                proc = _segment_encoder(seg, fps, crf)
+                proc = _segment_encoder(seg, fps, crf, encoder)
                 gl_failed = False
 
                 def capture() -> str:
@@ -245,6 +291,17 @@ def _render_range(k: int, comp: dict, frames: range, seg: Path, *, fps: int, crf
     except BaseException as e:
         if proc and proc.poll() is None:
             proc.kill()
+        if proc:
+            for pipe in (proc.stdin, proc.stderr):
+                try:
+                    if pipe and not pipe.closed:
+                        pipe.close()
+                except OSError:
+                    pass  # the encoder is gone; its pipe can no longer flush
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
         with shared.lock:
             if shared.failure is None:
                 shared.failure = e
@@ -256,7 +313,7 @@ def _render_range(k: int, comp: dict, frames: range, seg: Path, *, fps: int, crf
 def render(comp: dict, *, wav: Path, out: Path, total: float, fps: int, crf: int = 19,
            music: Path | None = None, music_volume: float = 0.12, thumb: Path | None = None,
            preview: Path | None = None, on_progress=None, on_preview=None, log=None, gpu: str = "auto",
-           workers: int = 1) -> dict:
+           workers: int = 1, encoder: str = "cpu") -> dict:
     """Render ``comp`` to ``out``. Raises HTMLRenderError on any template or browser problem.
 
     ``workers`` browsers draw consecutive frame ranges at the same time (see render_workers);
@@ -276,26 +333,39 @@ def render(comp: dict, *, wav: Path, out: Path, total: float, fps: int, crf: int
     threads = [threading.Thread(
         target=_render_range, name=f"render-{k}", daemon=True,
         args=(k, comp, range(bounds[k], bounds[k + 1]), segments[k]),
-        kwargs={"fps": fps, "crf": crf, "gpu": gpu, "windows": windows, "thumb": thumb,
+        kwargs={"fps": fps, "crf": crf, "gpu": gpu, "encoder": encoder, "windows": windows, "thumb": thumb,
                 "thumb_frame": thumb_frame, "preview": preview, "shared": shared,
                 "report": reports[k]}) for k in range(workers)]
     for th in threads:
         th.start()
     logged, last_pct = False, -1
-    while any(th.is_alive() for th in threads):
-        time.sleep(0.25)
-        if not logged and reports[0].get("info") and log:
-            logged = True
-            _log_page(log, comp, reports[0], nframes, fps, windows, workers)
-        if shared.preview_new.is_set():
-            shared.preview_new.clear()
-            if on_preview:
-                on_preview()
-        done = sum(shared.done)
-        pct = int(100 * done / nframes)
-        if on_progress and pct != last_pct and pct % 5 == 0:
-            last_pct = pct
-            on_progress(pct, done, nframes)
+    try:
+        while any(th.is_alive() for th in threads):
+            time.sleep(0.25)
+            if not logged and reports[0].get("info") and log:
+                logged = True
+                _log_page(log, comp, reports[0], nframes, fps, windows, workers)
+            if shared.preview_new.is_set():
+                shared.preview_new.clear()
+                if on_preview:
+                    on_preview()
+            done = sum(shared.done)
+            pct = int(100 * done / nframes)
+            if on_progress and pct != last_pct and pct % 5 == 0:
+                last_pct = pct
+                on_progress(pct, done, nframes)
+    except BaseException:
+        # A callback stopped the render (the user pressed Stop): the browsers stop at their next
+        # frame, close, and their half-written segments are removed.
+        shared.stop.set()
+        for th in threads:
+            th.join(timeout=30)
+        for seg in segments:
+            try:
+                seg.unlink(missing_ok=True)
+            except OSError:
+                pass  # still open by an encoder that is shutting down
+        raise
     for th in threads:
         th.join()
     try:
@@ -317,7 +387,8 @@ def render(comp: dict, *, wav: Path, out: Path, total: float, fps: int, crf: int
     seconds = time.time() - started
     return {"frames": nframes, "seconds": round(seconds, 1),
             "frames_per_second": round(nframes / max(seconds, 1e-6), 1),
-            "gpu": all(r.get("gpu") for r in reports), "gl_transitions": len(windows), "workers": workers}
+            "gpu": all(r.get("gpu") for r in reports), "gl_transitions": len(windows), "workers": workers,
+            "encoder": encoder}
 
 
 def _log_page(log, comp: dict, report: dict, nframes: int, fps: int, windows: list, workers: int) -> None:

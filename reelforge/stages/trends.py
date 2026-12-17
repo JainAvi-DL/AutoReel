@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import random
+import time
 
 import feedparser
 import requests
@@ -41,6 +42,7 @@ def trend_link(topic: dict, raw: list[dict]) -> tuple[str, str]:
 
 UA = {"User-Agent": "ReelForge/1.0 (trend research bot)"}
 TIMEOUT = 12
+SOURCE_SECONDS = 60  # a trend source that has not answered by then is skipped for this run
 
 
 def _google_trends(geo: str) -> list[dict]:
@@ -48,8 +50,13 @@ def _google_trends(geo: str) -> list[dict]:
     out = []
     for i, e in enumerate(feed.entries[:20]):
         traffic = e.get("ht_approx_traffic", "") or ""
-        out.append({"source": "google_trends", "title": e.title,
-                    "score": 100 - i * 3, "url": e.get("link", ""), "extra": traffic})
+        # Every item's <link> is the feed itself (run 23 showed the RSS XML as the "source page").
+        # The news article that made it trend is the real page; its headline says why.
+        news_url = e.get("ht_news_item_url", "") or ""
+        news = (e.get("ht_news_item_title", "") or "").strip()
+        out.append({"source": "google_trends", "title": e.title, "score": 100 - i * 3,
+                    "url": news_url if news_url.startswith("http") else "",
+                    "extra": "; ".join(x for x in (traffic, f"news: {news}" if news else "") if x)})
     return out
 
 
@@ -70,10 +77,20 @@ def _reddit() -> list[dict]:
 
 
 def _hackernews() -> list[dict]:
+    import concurrent.futures
+
     ids = requests.get("https://hacker-news.firebaseio.com/v0/topstories.json", timeout=TIMEOUT).json()[:12]
+
+    def item(i):
+        try:
+            return requests.get(f"https://hacker-news.firebaseio.com/v0/item/{i}.json", timeout=TIMEOUT).json() or {}
+        except (requests.RequestException, ValueError):
+            return {}
+    # 12 stories at once instead of one after another (one request each)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="hn") as pool:
+        items = list(pool.map(item, ids))
     out = []
-    for i in ids:
-        it = requests.get(f"https://hacker-news.firebaseio.com/v0/item/{i}.json", timeout=TIMEOUT).json() or {}
+    for it in items:
         if it.get("title"):
             out.append({"source": "hackernews", "title": it["title"],
                         "score": min(100, it.get("score", 0) / 10), "url": it.get("url", "")})
@@ -165,22 +182,35 @@ def run(ctx) -> dict:
     counts: dict[str, int] = {}  # signals per source, for the trends QA
     labels = {"google_trends": "Google Trends", "reddit": "Reddit", "hackernews": "Hacker News",
               "wikipedia": "Wikipedia", "ollama_web": "Ollama web search"}
-    for name in cfg["trends"]["sources"]:
-        fn = SOURCES.get(name)
-        if not fn:
-            continue
-        lbl = labels.get(name, name)
-        ctx.step(lbl, "running", "fetching…")
-        try:
-            items = fn(cfg["trends"]["geo"]) if name == "google_trends" else fn()
-            raw += items
-            counts[name] = len(items)
-            ctx.step(lbl, "done" if items else "skipped", f"{len(items)} signals" if items else "blocked / empty")
-            ctx.log(f"{name}: {len(items)} signals")
-        except Exception as e:
-            counts[name] = 0
-            ctx.step(lbl, "failed", type(e).__name__)
-            ctx.log(f"{name}: unavailable ({type(e).__name__})", "warn")
+    # All sources at once: the slowest one sets the time, not the sum (run 25: 22 + 7 + 170 + 13 s
+    # one after another). Steps and logs stay on this thread, in the configured order.
+    import concurrent.futures
+
+    names = [n for n in cfg["trends"]["sources"] if SOURCES.get(n)]
+    for name in names:
+        ctx.step(labels.get(name, name), "running", "fetching…")
+    started = time.time()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(names)), thread_name_prefix="trend")
+    futures = {name: pool.submit(SOURCES[name], cfg["trends"]["geo"]) if name == "google_trends"
+               else pool.submit(SOURCES[name]) for name in names}
+    try:
+        for name in names:
+            lbl = labels.get(name, name)
+            try:
+                items = futures[name].result(timeout=max(1.0, SOURCE_SECONDS - (time.time() - started)))
+                raw += items
+                counts[name] = len(items)
+                ctx.step(lbl, "done" if items else "skipped", f"{len(items)} signals" if items else "blocked / empty")
+                ctx.log(f"{name}: {len(items)} signals")
+            except Exception as e:
+                counts[name] = 0
+                why = "too slow" if isinstance(e, concurrent.futures.TimeoutError) else type(e).__name__
+                ctx.step(lbl, "failed", why)
+                ctx.log(f"{name}: unavailable ({why})", "warn")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    ctx.log(f"Trend sources: {sum(counts.values())} signals from {len(names)} sources in "
+            f"{time.time() - started:.1f}s (fetched in parallel)")
 
     # Skip topics we already made recently
     recent = {r["topic"].lower() for r in db.q("SELECT topic FROM reels WHERE created > ?",
@@ -213,7 +243,11 @@ def run(ctx) -> dict:
 
     ctx.step("Dedupe & rank", "done", f"{len(raw)} signals · {len(recent)} recent skipped")
     ctx.step("AI topic selection", "running", "choosing angles…")
-    listing = "\n".join(f"- [{t['source']}] {t['title']} (score {t['score']:.0f})" for t in pool)
+    # A Google trend is only a search phrase ("mumbai temperature"); the news headline that
+    # came with it says why people search it today, so the topic can answer that.
+    listing = "\n".join(f"- [{t['source']}] {t['title']} (score {t['score']:.0f})"
+                        + (f" | {t['extra'].split('news: ', 1)[1][:140]}" if "news: " in str(t.get("extra", "")) else "")
+                        for t in pool)
     data, src = llm.ask_json(
         system=("You are a viral short-form content strategist. You turn today's trending signals "
                 "into Instagram Reel topics that fit a creator's niche and will stop the scroll."),

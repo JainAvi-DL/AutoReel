@@ -55,6 +55,7 @@ video:
   transition_seconds: 0.25
   crf: 19
   render_workers: auto
+  encoder: auto
   gpu: auto
   caption_words: 6
   max_beat_seconds: 4
@@ -84,6 +85,7 @@ design:
   vignette: true
   presenter: true
   models_3d: true
+  cta_card: true
 media:
   free_photos: true
   max_free_photos: 4
@@ -95,6 +97,8 @@ media:
   depth_photos: true
   lottie: true
   max_stickers: 3
+  credit_photos: true
+  photo_cards: true
 upload:
   auto_publish: false
   headless: false
@@ -107,6 +111,7 @@ scheduler:
 research:
   enabled: true
   max_sources_per_topic: 5
+  parallel_topics: 3
   min_relevance: 0.45
   headless: true
   ollama_web: true

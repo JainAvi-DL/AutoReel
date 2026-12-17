@@ -42,7 +42,7 @@ def test_render_workers_setting():
     assert htmlvideo.render_workers(1800, "nonsense") == 1
     assert htmlvideo.render_workers(100, 3) == 1        # a short clip: starting browsers costs more
     assert htmlvideo.render_workers(1800, 99) == htmlvideo.MAX_WORKERS
-    assert 1 <= htmlvideo.render_workers(1800, "auto") <= 3
+    assert 1 <= htmlvideo.render_workers(1800, "auto") <= 5   # 5 on 12+ threads (runs 24-26 benchmark)
 
 
 def _small_comp():

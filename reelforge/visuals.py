@@ -175,8 +175,42 @@ def extract_number(text: str) -> dict | None:
     number = factcheck.best_number(text)
     if not number:
         return None
+    return _number_data(number)
+
+
+def _number_data(number: dict) -> dict:
     return {"value": number["value"], "unit": number["unit"], "currency": number["currency"],
             "label": number["label"] or "Key number"}
+
+
+def spoken_numbers(scene: dict) -> list[str]:
+    """Numbers the viewer hears or reads in a scene (not small counts below 10)."""
+    text = f"{scene.get('narration', '')} {scene.get('on_screen_text', '')}"
+    return [n for n in re.findall(r"\d[\d,]*(?:\.\d+)?", text) if (_as_float(n) or 0) >= 10 or "." in n]
+
+
+def unit_said(unit: str, scene: dict) -> bool:
+    """Is the number's unit in the scene too? "40 MB CPU" is not "40% smaller installers"."""
+    if not unit:
+        return True
+    text = f"{scene.get('narration', '')} {scene.get('on_screen_text', '')}".lower()
+    if unit == "%" or unit.lower() in ("percent", "per cent"):
+        return "%" in text or "percent" in text or "per cent" in text or "pratishat" in text
+    return unit.lower() in text
+
+
+def scene_number(text: str, scene: dict) -> dict | None:
+    """The number for a scene's number card: one the voice says, with its unit, if the fact has it.
+
+    Run 25 said "300 terabytes" with a card of "256 million rows" from the same fact: the
+    sentence had both, and the card took the one that scores higher on screen. Run 26's
+    re-render said "40 MB CPU" and the card showed "40% smaller installers" (same value).
+    """
+    said = [n for n in factcheck.numbers(text) if n["score"] >= 0.5 and said_in_scene(n["value"], scene)
+            and unit_said(n["unit"], scene)]
+    if said:
+        return _number_data(said[0])
+    return extract_number(text)
 
 
 def extract_timeline(text: str) -> list[dict]:
@@ -372,7 +406,7 @@ def _candidates(topic, scene, fact, fact_obj, stock, assets, cfg, previous_kind,
             {"data_fit": 0.6, "explanatory": 0.55, "clarity": 0.9, "motion": 0.8,
              "readiness": 1, "cost": 1}))
 
-    number = extract_number(text)
+    number = scene_number(text, scene)
     if number:
         candidates.append(_candidate(
             "number_card", "native", "Key number", number, fact, base["source"], base["source_title"],
@@ -563,6 +597,21 @@ def _candidates(topic, scene, fact, fact_obj, stock, assets, cfg, previous_kind,
 ONCE_PER_REEL = {"map", "source_page", "model3d"}  # striking once, repetitive twice
 
 
+def repeats_title(candidate: dict, title: str, chosen: dict | None = None) -> bool:
+    """A headline that only says the scene title again (plus the main card's number).
+
+    Run 22: "5x zyada vulnerabilities" was the title above the 5x number card, then the same
+    words came back as the beat-2 headline; run 23 did the same with "1962: 7.4°C RECORD".
+    """
+    if candidate.get("kind") != "headline":
+        return False
+    said = {factcheck.stem(w) for w in factcheck.terms(str((candidate.get("data") or {}).get("text", "")),
+                                                        generic=False)}
+    shown = f"{title} {json.dumps((chosen or {}).get('data') or {}, ensure_ascii=False, default=str)}"
+    known = {factcheck.stem(w) for w in factcheck.terms(shown, generic=False)}
+    return bool(said) and said <= known
+
+
 def match_model(scene: dict, models: list[dict]) -> tuple[set, dict] | None:
     """(matching words, model) for the 3D model the scene's own words name, or None."""
     text = f"{scene.get('narration', '')} {scene.get('on_screen_text', '')}"
@@ -573,9 +622,18 @@ def match_model(scene: dict, models: list[dict]) -> tuple[set, dict] | None:
     best = None
     for m in models:
         hits = words & {factcheck.stem(w) for w in m.get("words", [])}
+        if hits and hits <= WEAK_MODEL_WORDS:
+            continue  # only a word with many meanings: run 25 showed a chess board for "cat-mouse game"
         if hits and (best is None or len(hits) > len(best[0])):
             best = (hits, m)
     return best
+
+
+# Words that name a model's thing only sometimes ("game" in "cat and mouse game", "board" of a
+# company, "time" in every sentence). Alone they never bring a 3D model.
+WEAK_MODEL_WORDS = {factcheck.stem(w) for w in (
+    "game", "board", "strategy", "time", "sound", "voice", "news", "loud", "price", "sale", "shop",
+    "picture", "photo", "screen", "display", "watch", "hardware", "electronics")}
 
 
 def _as_float(raw: str) -> float | None:
@@ -700,9 +758,15 @@ def scene_errors(entry: dict, scene: dict, match: float = 0.0) -> list[str]:
     with a chart of the sourced 12 h and 9 h. Run 16 showed '75' (from the 'FTP-75' test
     cycle in a Volkswagen fact, match 0.145) in a scene about TVs that never says 75.
     """
+    kind, data = entry.get("kind"), entry.get("data") or {}
+    spoken = spoken_numbers(scene)
+    if kind == "number_card" and spoken and not said_in_scene(data.get("value", ""), scene):
+        # the voice says another number: two numbers at once confuse (run 25: 300 TB said, 256 million shown)
+        return [f"number {data.get('value')} is shown while the scene says {spoken[0]}"]
+    if kind == "number_card" and spoken and not unit_said(str(data.get("unit") or ""), scene):
+        return [f"{data.get('value')}{data.get('unit')} is shown, but the scene never says '{data.get('unit')}'"]
     if match >= STRONG_FACT_MATCH:
         return []
-    kind, data = entry.get("kind"), entry.get("data") or {}
     if kind == "number_card" and not said_in_scene(data.get("value", ""), scene):
         return [f"number {data.get('value')} is not said or shown in this scene"]
     if kind in ("bar_chart", "line_chart", "table"):
@@ -914,7 +978,8 @@ def plan_visuals(topic: dict, script: dict, cfg: dict, stock_flags: list[bool],
         # renderer's jump-zoom is the better beat change when no second data visual exists.
         alternate = next((c for c in approved if c is not chosen and c["kind"] != chosen["kind"]
                           and c["kind"] not in ("asset", "manim_scene", "concept")
-                          and c["score"] >= MIN_ALTERNATE_SCORE), None)
+                          and c["score"] >= MIN_ALTERNATE_SCORE
+                          and not repeats_title(c, scene.get("on_screen_text", ""), chosen)), None)
         chosen["alternates"] = [{k: v for k, v in alternate.items() if k != "alternates"}] if alternate else []
         # Other visuals the supervisor approved: the director may swap one in (stages/director.py).
         chosen["approved"] = [{k: c[k] for k in ("kind", "renderer", "label", "data", "source", "source_title",

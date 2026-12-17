@@ -13,6 +13,7 @@ from reelforge.stages import director
 def _offline_media(monkeypatch):
     monkeypatch.setattr(media, "search_openverse", lambda *a, **k: [])
     monkeypatch.setattr(media, "search_nasa", lambda *a, **k: [])
+    monkeypatch.setattr(media, "search_commons", lambda *a, **k: [])
     monkeypatch.setattr(media, "screenshot_page", lambda *a, **k: None)
     monkeypatch.setattr(styles, "_recent_packs", lambda limit=5: [])
     # The director is an AI call: tests that want one replace director._ask themselves.

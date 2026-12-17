@@ -25,6 +25,7 @@ import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from .. import characters, config, decisions, depth, factcheck, htmlvideo, library, loudness, qa, scoring, sound, styles
+from .. import icons as icon_lib
 from .. import media as media_lib
 from .. import visuals as visual_engine
 from . import director as director_stage
@@ -114,23 +115,43 @@ def _wav_duration(wav: Path) -> float:
         return w.getnframes() / w.getframerate()
 
 
+TTS_RETRY_WAITS = (0, 3, 8)  # seconds before each Edge TTS attempt
+
+
 def synthesize(ctx, text: str, workdir: Path) -> tuple[Path, float, list[dict]]:
     vcfg = ctx.cfg["video"]
     mp3, wav = workdir / "voice.mp3", workdir / "voice.wav"
     marks: list[dict] = []
-    try:
-        marks = asyncio.run(_edge_tts(text, vcfg["voice"], vcfg.get("voice_rate", "+0%"),
-                                      vcfg.get("voice_pitch", "+0Hz"), mp3))
-        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(mp3), "-ar", "48000", "-ac", "2", str(wav)],
-                       check=True)
-        ctx.log(f"Neural voice: {vcfg['voice']} ({len(marks)} word timings)")
-    except Exception as e:
-        ctx.log(f"edge-tts unavailable ({type(e).__name__}); falling back to Windows SAPI voice", "warn")
-        raw = workdir / "voice_raw.wav"
-        _sapi_tts(text, raw)
-        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(raw), "-ar", "48000", "-ac", "2", str(wav)],
-                       check=True)
-    return wav, _wav_duration(wav), marks
+    errors = []
+    # Edge TTS sometimes drops the connection (run 25: ConnectionClosedBeforeAudio) and the reel
+    # got the robotic Windows voice reading Hinglish. A retry almost always works.
+    for attempt, wait in enumerate(TTS_RETRY_WAITS):
+        if wait:
+            time.sleep(wait)
+        try:
+            marks = asyncio.run(_edge_tts(text, vcfg["voice"], vcfg.get("voice_rate", "+0%"),
+                                          vcfg.get("voice_pitch", "+0Hz"), mp3))
+            if not mp3.exists() or mp3.stat().st_size < 1000:
+                raise RuntimeError("no audio received")
+            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(mp3), "-ar", "48000", "-ac", "2",
+                            str(wav)], check=True)
+            ctx.voice_engine = "edge"
+            ctx.log(f"Neural voice: {vcfg['voice']} ({len(marks)} word timings)"
+                    + (f" after {attempt} retry(s)" if attempt else ""))
+            return wav, _wav_duration(wav), marks
+        except Exception as e:
+            errors.append(type(e).__name__)
+            if attempt < len(TTS_RETRY_WAITS) - 1:
+                ctx.log(f"edge-tts failed ({type(e).__name__}); trying again in "
+                        f"{TTS_RETRY_WAITS[attempt + 1]:g}s", "warn")
+    ctx.voice_engine = "sapi"
+    ctx.log(f"edge-tts unavailable after {len(errors)} tries ({', '.join(errors)}); falling back to "
+            "Windows SAPI voice (check the reel before approving)", "warn")
+    raw = workdir / "voice_raw.wav"
+    _sapi_tts(text, raw)
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(raw), "-ar", "48000", "-ac", "2", str(wav)],
+                   check=True)
+    return wav, _wav_duration(wav), []
 
 
 SILENCE_RMS = 0.01  # ~ -40 dBFS: below this a stretch of the voice track counts as silent
@@ -244,17 +265,33 @@ def plan_beats(scene_t: list[tuple[float, float]], bounds: list[tuple[int, int]]
 
 
 def align_words(words: list[str], marks: list[dict], duration: float) -> list[tuple[float, float]]:
-    """Map each script word to (start, end) seconds using TTS word boundaries when present."""
+    """Map each script word to (start, end) seconds using TTS word boundaries when present.
+
+    The voice's word list is not the script's: "v2.6.0" comes back as five marks ('v2', '.',
+    '6', '.', '0'), "40%" may be two. Run 26 matched each word within the next 4 marks, lost
+    its place after "v2.6.0", and every later scene started too early (the CTA at 16 s of a
+    49 s reel). Now both lists are aligned as sequences (difflib): equal words are anchors,
+    and the words between two anchors share the time of the marks between them.
+    """
+    import difflib
+
     times: list[tuple[float, float] | None] = [None] * len(words)
-    j = 0
-    for i, w in enumerate(words):
-        nw = _norm(w)
-        for k in range(j, min(j + 4, len(marks))):
-            nm = _norm(marks[k]["text"])
-            if nm and (nm == nw or nm in nw or nw in nm):
-                times[i] = (marks[k]["start"], marks[k]["end"])
-                j = k + 1
-                break
+    a = [_norm(w) for w in words]
+    b = [_norm(m["text"]) for m in marks]
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for k in range(i2 - i1):
+                times[i1 + k] = (marks[j1 + k]["start"], marks[j1 + k]["end"])
+        elif tag == "replace" and i2 > i1:
+            # The voice said these words differently ("v2.6.0" -> v2 . 6 . 0): share the marks' span.
+            t0, t1 = marks[j1]["start"], max(marks[j2 - 1]["end"], marks[j1]["start"] + 0.05)
+            weights = [len(w) + 1 for w in words[i1:i2]]
+            total, t = sum(weights), t0
+            for k, wgt in enumerate(weights):
+                d = (t1 - t0) * wgt / total
+                times[i1 + k] = (t, t + d)
+                t += d
     # Fill gaps: proportional by character length between known anchors
     if not any(times):
         total = sum(len(w) + 1 for w in words)
@@ -927,10 +964,15 @@ RECAP_KINDS = ("number_card", "bar_chart", "line_chart", "table", "timeline")
 
 MEDIA_DEFAULTS = {"free_photos": True, "max_free_photos": 4, "free_photo_seconds": 30, "source_page": True,
                   "sfx": True, "sfx_volume": 0.35, "animated_emoji": False, "depth_photos": True,
-                  "lottie": True, "max_stickers": 3}
+                  "lottie": True, "max_stickers": 3,
+                  # CC BY photos too (the author is credited in the caption), and photos shown as a
+                  # framed card in the scene instead of a dimmed background (HTML engine).
+                  "credit_photos": True, "photo_cards": True}
 # Phase 4 look: after-effects, GPU transitions, the presenter and 3D models (HTML engine only).
 DESIGN_DEFAULTS = {"gpu_transitions": True, "grain": "auto", "light_leaks": True, "vignette": True,
-                   "presenter": True, "models_3d": True}
+                   "presenter": True, "models_3d": True, "cta_card": True}
+PHOTO_CARD_MIN_SIDE = 600   # px: a smaller photo looks soft in a 980 px card
+TEXT_KINDS = ("headline", "concept")  # a photo card goes before these; after a data card
 # Depth maps are stretched to 0-1, so even a blank page has a high spread (grey card: 0.32).
 # This only catches maps that come out uniform; the parallax is small enough for flat pictures.
 MIN_DEPTH_SPREAD = 0.12
@@ -973,19 +1015,32 @@ NOT_VISUAL = set("use uses used using make makes made work works get gets go goe
                  "reason reasons fact facts update updates case cases point points record track version "
                  "value number numbers percent method process check checks test tests study studies analysis "
                  "claim claims prediction hype myth myths future risk risks crisis way thing things abstract "
-                 "concept idea ideas truth secret secrets".split())
+                 "concept idea ideas truth secret secrets "
+                 # Qualities and diagram words: run 26 searched "fast speed" and got children in fast
+                 # motion; writers often add "icon" or "graph" ("efficiency speed icon").
+                 "fast faster fastest speed slow slower big bigger small smaller new old high higher low lower "
+                 "better best smart futuristic digital modern efficiency efficient performance powerful "
+                 "icon icons graph graphs symbol illustration vector".split())
 
 
 def photo_query(keyword: str) -> str:
     """A short search query (up to three key words) for the free photo libraries."""
     words = [w for w in dict.fromkeys(factcheck.terms(keyword, generic=False)) if w not in NOT_VISUAL]
-    return " ".join(words[:3]) or keyword
+    return " ".join(words[:3])  # "" = nothing a photo can show: no search
 
 
 def _free_photo(ctx, keyword: str, label: str, cache: Path, W: int, H: int,
-                deadline: float | None = None) -> tuple[Image.Image, dict] | None:
-    """A CC0 / public-domain photo for a scene background, softened if it must be upscaled a lot."""
-    found = media_lib.find_photo(ctx, photo_query(keyword), label, cache, deadline=deadline)
+                deadline: float | None = None, credit_ok: bool = False, card: bool = False,
+                query: str | None = None, context: str = "") -> tuple[Image.Image, dict] | None:
+    """A free photo for a scene: a background (softened if it must be upscaled a lot) or,
+    with ``card``, a sharp photo for a framed card (at least PHOTO_CARD_MIN_SIDE px)."""
+    query = query or photo_query(keyword)
+    if not query.strip():
+        ctx.log(f"Free photo for {label}: skipped, '{keyword}' names nothing a photo can show")
+        return None
+    found = media_lib.find_photo(ctx, query, label, cache, deadline=deadline,
+                                 credit_ok=credit_ok, min_side=PHOTO_CARD_MIN_SIDE if card else 0,
+                                 context=context)
     if found is None:
         return None
     try:
@@ -1000,35 +1055,136 @@ def _free_photo(ctx, keyword: str, label: str, cache: Path, W: int, H: int,
         except ValueError:
             meta = {}
     upscale = max(W * 1.18 / img.width, H * 1.18 / img.height)
-    if upscale > 1.6:  # a small photo would look pixelated: a soft blur reads as depth of field
+    if not card and upscale > 1.6:  # a small background would look pixelated: blur reads as depth of field
         img = img.filter(ImageFilter.GaussianBlur(min(4.0, 0.9 * upscale)))
     credit = {"keyword": keyword, "source": meta.get("provider", "openverse"),
-              "licence": meta.get("licence", "CC0"), "page": meta.get("page", ""),
-              "title": meta.get("title", ""), "creator": meta.get("creator", "")}
+              "licence": meta.get("licence", "CC0"), "licence_name": meta.get("licence_name", ""),
+              "page": meta.get("page", ""), "title": meta.get("title", ""), "creator": meta.get("creator", "")}
+    credit["credit_line"] = media_lib.credit_line(credit)
     return img, credit
+
+
+def hook_query(topic: dict) -> str:
+    """Photo search words for the hook: the trend's own short name ("Gemini Titanium"), not the
+    headline. Run 22 searched "architecture gemini titanium" from "The Architecture of 'Gemini
+    Titanium'..." and showed a titanium-clad museum in Denver."""
+    trend = factcheck.trend_title(topic)
+    words = [w for w in factcheck.terms(trend, generic=False) if w not in NOT_VISUAL]
+    return " ".join(dict.fromkeys(words)) if 1 <= len(words) <= 4 else photo_query(topic["topic"])
+
+
+def hook_context(topic: dict) -> str:
+    """What the reel is about besides the trend's name: the hook photo must share one of these
+    words, so a name shared by another thing (Gemini the spacecraft) is not enough."""
+    name = set(hook_query(topic).split())
+    words = factcheck.terms(f"{topic.get('topic', '')} {topic.get('angle', '')} {topic.get('category', '')}",
+                            generic=False)
+    return " ".join(w for w in dict.fromkeys(words) if w not in name and w not in NOT_VISUAL)
+
+
+def photo_card(img: Image.Image, credit: dict, scene: int, workdir: Path) -> dict:
+    """A planner entry that shows a free photo as a framed card (reel.js C.photo)."""
+    path = workdir / f"photo_{scene}.jpg"
+    im = img.copy()
+    im.thumbnail((1400, 1400))
+    im.save(path, quality=88)
+    who = re.sub(r"\s+", " ", credit.get("creator") or "").strip()
+    lic = credit.get("licence_name") or credit.get("licence") or ""
+    return {"kind": "photo", "renderer": "native", "label": "Photo",
+            "data": {"src": path.resolve().as_uri(), "width": im.width, "height": im.height,
+                     "credit": (f"Photo: {who[:40]} · {lic}" if who else f"Photo · {lic}").strip(" ·"),
+                     "keyword": credit.get("keyword", "")},
+            "fact": "", "source": credit.get("page", ""), "source_title": credit.get("title", "")[:80],
+            "score": 80.0, "photo": True}
+
+
+CTA_ICONS = {"like": "heart", "comment": "message-circle", "share": "send", "save": "bookmark", "tick": "circle-check"}
+
+
+def cta_card_entry(script: dict, plan_scenes: list[dict], visual_plan: list[dict | None],
+                   cta_title: str, seconds: float) -> dict | None:
+    """The ending card (reel.js C.cta): a recap of up to three key points, the CTA in big type,
+    its question, and the like/comment/share/save buttons animating in.
+
+    Runs 22 and 23 ended on the recap number card three beats in a row ("5x verified
+    vulnerabilities" under "Comment mein batao"), which had nothing to do with the ask.
+    """
+    icons = {k: (icon_lib.named(n) or {}).get("svg", "") for k, n in CTA_ICONS.items()}
+    if not icons["comment"]:
+        return None
+    data_scenes = {e["scene_index"] for e in visual_plan if e and e["kind"] in RECAP_KINDS}
+    story = [ps for ps in plan_scenes if ps.get("kind") == "scene" and ps.get("title")]
+    ranked = [ps for ps in story if ps["i"] in data_scenes] + [ps for ps in story if ps["i"] not in data_scenes]
+    recap = [ps["title"] for ps in sorted(ranked[:3], key=lambda ps: ps["i"])]
+    question = next((s.strip() for s in re.split(r"(?<=[?!.])\s+", script.get("cta") or "") if "?" in s), "")
+    return {"kind": "cta", "renderer": "native", "label": "Comment card", "scene_index": None,
+            "data": {"text": cta_title, "question": question[:140], "recap": recap, "icons": icons,
+                     "seconds": round(max(1.5, seconds), 2)}, "source": "", "source_title": ""}
+
+
+def place_photo_card(entry: dict, card: dict, n_beats: int, title: str = "") -> bool:
+    """Put a photo card into a scene's pictures; False if the scene has no room for it.
+
+    Before a headline or concept (a photo explains more than words on a card), after a data
+    card (the number is the point; the photo is beat 2). Never more pictures than beats: the
+    last beat card goes when the scene is full. A headline that only repeats the scene title
+    goes too when the other pictures fill the beats (the title is shown above the photo).
+    """
+    parts = [dict(entry)] + [dict(a) for a in entry.get("alternates") or []]
+    if entry["kind"] not in TEXT_KINDS and n_beats < 2:
+        return False
+    if entry["kind"] in TEXT_KINDS:
+        main = {k: v for k, v in entry.items() if k not in ("alternates", "approved", "options")}
+        echo = visual_engine.repeats_title(main, title) and len(parts) >= n_beats
+        new_parts = [card] + ([] if echo else [main]) + parts[1:]
+    else:
+        new_parts = [parts[0], card] + parts[1:]
+    while len(new_parts) > max(1, n_beats) and any(p.get("beat_card") for p in new_parts[2:]):
+        last = max(k for k, p in enumerate(new_parts) if k >= 2 and p.get("beat_card"))
+        new_parts.pop(last)
+    head = new_parts[0]
+    keep = {k: entry[k] for k in ("scene_index", "options", "approved", "fact_match", "fact_matched", "brief")
+            if k in entry}
+    entry.clear()
+    entry.update({**head, **keep, "alternates": [
+        {k: v for k, v in p.items() if k not in ("alternates", "approved", "options")} for p in new_parts[1:]]})
+    entry["reason"] = (head.get("reason") or f"{head['kind']} first") + " · free photo card added"
+    return True
 
 
 def add_free_photos(ctx, wanted: list[int], bgs: list, plan_scenes: list[dict], keywords: list[str],
                     cache: Path, W: int, H: int, msettings: dict, engine: str, style_pack: str | None,
-                    credits: list[dict], workdir: Path) -> tuple[int, float]:
-    """Search CC0 / public-domain photos for ``wanted`` scenes; returns (photos found, seconds).
+                    credits: list[dict], workdir: Path, visual_plan: list[dict | None] | None = None,
+                    beats: list | None = None, topic: dict | None = None) -> tuple[int, float]:
+    """Search free photos for ``wanted`` scenes; returns (photos found, seconds).
 
-    Runs after the style pack is chosen: light packs (Editorial Light, Paper Tutorial) cover a
-    photo with a 78% white tint, so the search is skipped for them. The time budget is strict:
-    every request gets only the seconds that are left (run 20's search took 70 s of a 30 s budget).
+    Runs after the style pack is chosen. With the HTML engine a story scene's photo becomes a
+    framed photo card among its pictures (place_photo_card); the hook's photo is a background.
+    Light packs (Editorial Light, Paper Tutorial) cover a background with a 78% white tint, so
+    they only search for photo cards. The time budget is strict: every request gets only the
+    seconds that are left (run 20's search took 70 s of a 30 s budget).
     """
     if not wanted:
         return 0, 0.0
     budget = max(0.0, float(msettings.get("free_photo_seconds", 30)))
-    if engine == "html" and style_pack in styles.LIGHT_PACKS:
-        label = styles.pack(style_pack)["label"]
-        decisions.decide(ctx, "media", "free photos", [
-            decisions.option("search free photos", 0, rejected=True,
-                             why=f"the '{label}' pack covers photos with a 78% white tint, so they would barely show"),
-            decisions.option("skip the search", 70, why=f"saves up to {budget:g}s; the pack draws its own page background")],
-            chosen="skip the search", rule="search only when the style pack shows photos")
-        ctx.log(f"Free photos: skipped, the '{label}' pack hides photos under a white tint")
-        return 0, 0.0
+    light = engine == "html" and style_pack in styles.LIGHT_PACKS
+    # Story scenes show their photo as a framed card (sharp, not dimmed); only the hook keeps a
+    # photo background. Light packs had no photos at all (run 23: 12 white text cards in a row).
+    cards_on = engine == "html" and bool(msettings.get("photo_cards", True)) and visual_plan is not None
+    by_scene = {e["scene_index"]: e for e in (visual_plan or []) if e}
+    if light:
+        wanted = [i for i in wanted if cards_on and i in by_scene]
+        if not wanted:
+            label = styles.pack(style_pack)["label"]
+            decisions.decide(ctx, "media", "free photos", [
+                decisions.option("search free photos", 0, rejected=True,
+                                 why=f"the '{label}' pack covers photo backgrounds with a white tint, and "
+                                     "photo cards are off"),
+                decisions.option("skip the search", 70, why=f"saves up to {budget:g}s")],
+                chosen="skip the search", rule="search only when the reel can show the photos")
+            ctx.log(f"Free photos: skipped, the '{label}' pack hides photo backgrounds under a white tint")
+            return 0, 0.0
+    credit_ok = bool(msettings.get("credit_photos", True))
     started = time.time()
     deadline = started + budget
     left, found = int(msettings.get("max_free_photos", 4)), 0
@@ -1039,17 +1195,48 @@ def add_free_photos(ctx, wanted: list[int], bgs: list, plan_scenes: list[dict], 
             ctx.log(f"Free photos: time budget of {budget:g}s used up; remaining scenes use the drawn background",
                     "warn")
             break
+        as_card = cards_on and i in by_scene
+        n_beats = len(beats[i]) if beats and i < len(beats) else 1
+        if as_card and by_scene[i]["kind"] not in TEXT_KINDS and n_beats < 2:
+            continue  # one beat with a data card: the number matters more than a photo
         left -= 1
-        free = _free_photo(ctx, keywords[min(i, len(keywords) - 1)], f"scene {i}", cache, W, H, deadline)
+        keyword = keywords[min(i, len(keywords) - 1)]
+        hook = i == 0 and bool(topic)
+        # A photo card must also share a word with what the scene says: run 26's "100x faster" scene
+        # searched "motion" and got a bird in flight (no word of the scene in it).
+        scene_words = (f"{plan_scenes[i].get('narration', '')} {plan_scenes[i].get('title', '')}"
+                       if as_card and not hook else "")
+        free = _free_photo(ctx, keyword, f"scene {i}", cache, W, H, deadline, credit_ok=credit_ok, card=as_card,
+                           query=hook_query(topic) if hook else None,
+                           context=hook_context(topic) if hook else scene_words)
         if free is None:
+            continue
+        credits.append(free[1])
+        found += 1
+        if as_card:
+            entry = by_scene[i]
+            backup = json.loads(json.dumps(entry, default=str))
+            try:
+                placed = place_photo_card(entry, photo_card(free[0], free[1], i, workdir), n_beats,
+                                          plan_scenes[i].get("title", ""))
+            except Exception as e:  # a photo must never cost the reel its visuals
+                entry.clear()
+                entry.update(backup)
+                placed = False
+                ctx.log(f"Free photo: scene {i} card not added ({type(e).__name__}: {e})", "warn")
+            if placed:
+                plan_scenes[i].update({"visual": "Photo", "free_photo": True})
+                ctx.log(f"Free photo: scene {i} shows '{free[1]['title'][:50]}' as a photo card "
+                        f"({free[1].get('licence_name') or free[1]['licence']})")
+            else:
+                credits.remove(free[1])
+                found -= 1
             continue
         bg = PhotoBG(free[0], W, H, i)
         bg.free = True  # a background behind the cards, never the scene's main visual
         bgs[i] = bg
         plan_scenes[i].update({"bg": "photo", "free_photo": True})
         bg.frame(0.3).resize((180, 320)).save(workdir / f"bg_{i}.jpg", quality=82)
-        credits.append(free[1])
-        found += 1
     if isinstance(bgs[0], PhotoBG):
         for j, ps in enumerate(plan_scenes):
             if ps.get("kind") == "loop":  # the loop line flows back into the hook: same picture
@@ -1196,7 +1383,8 @@ def build_composition(*, vcfg, W, H, FPS, total, words, times, chunk_d, caption_
                       beats, bgs, plan_scenes, visual_plan, cta_index, recap_entry, colors,
                       workdir: Path, style_pack: str | None = None, motion_plan: list[dict] | None = None,
                       msettings: dict | None = None, credits: list[str] | None = None,
-                      design: dict | None = None, presenter: dict | None = None) -> dict:
+                      design: dict | None = None, presenter: dict | None = None,
+                      cta_entry: dict | None = None) -> dict:
     """Everything the browser needs to draw the reel, as plain JSON.
 
     ``style_pack`` and ``motion_plan`` come from styles.py; without them reel.js uses its
@@ -1218,7 +1406,9 @@ def build_composition(*, vcfg, W, H, FPS, total, words, times, chunk_d, caption_
     scenes, lottie_used = [], False
     for i, (a, b) in enumerate(scene_t):
         entry = by_scene.get(i)
-        if i == cta_index and entry is None and recap_entry is not None:
+        if i == cta_index and entry is None and cta_entry is not None:
+            entry = cta_entry
+        elif i == cta_index and entry is None and recap_entry is not None:
             entry = {**recap_entry, "alternates": []}
         ps = plan_scenes[i]
         scene = {
@@ -1487,7 +1677,7 @@ def render_qa(ctx, out: Path, total: float) -> dict | None:
     except Exception as e:  # QA must never cost the reel
         ctx.log(f"Render QA skipped ({type(e).__name__})", "warn")
         return None
-    return qa.review(ctx, "render", qa.render_checks(stats, total))
+    return qa.review(ctx, "render", qa.render_checks(stats, total, sync=getattr(ctx, "sync_stats", None)))
 
 
 def _render_html(ctx, *, vcfg, W, H, FPS, total, nframes, wav, music, msettings=None, sound_notes=None,
@@ -1518,21 +1708,24 @@ def _render_html(ctx, *, vcfg, W, H, FPS, total, nframes, wav, music, msettings=
             ctx.step(label, "running", f"{pct}% · frame {fi} · browser")
 
         workers = htmlvideo.render_workers(nframes, vcfg.get("render_workers", "auto"))
+        encoder = htmlvideo.pick_encoder(vcfg.get("encoder", "auto"))
         render_args = dict(wav=audio, out=out, total=total, fps=FPS, crf=int(vcfg.get("crf", 19)),
                            music=music[0] if music else None, music_volume=float(vcfg.get("music_volume", 0.12)),
                            thumb=thumb, preview=workdir / "preview.jpg", on_progress=progress,
                            on_preview=ctx.preview, log=ctx.log, gpu=gpu_mode)
         try:
-            stats = htmlvideo.render(comp, workers=workers, **render_args)
+            stats = htmlvideo.render(comp, workers=workers, encoder=encoder, **render_args)
         except Exception as e:
-            if workers == 1:
+            if workers == 1 and encoder == "cpu":
                 raise
-            # Several browsers at once can run out of memory on a small PC: try once with one.
-            ctx.log(f"Parallel render with {workers} browsers failed ({type(e).__name__}: {str(e)[:160]}); "
-                    "rendering again with one browser", "warn")
-            stats = htmlvideo.render(comp, workers=1, **render_args)
+            # Several browsers at once can run out of memory on a small PC, and a graphics driver can
+            # refuse the hardware encoder: try once with one browser and the CPU encoder.
+            ctx.log(f"Render with {workers} browsers and the {encoder} encoder failed ({type(e).__name__}: "
+                    f"{str(e)[:160]}); rendering again with one browser and the CPU encoder", "warn")
+            stats = htmlvideo.render(comp, workers=1, encoder="cpu", **render_args)
         effects["gpu"] = stats.get("gpu", False)
         effects["workers"] = stats.get("workers", 1)
+        effects["encoder"] = stats.get("encoder", "cpu")
     except Exception as e:
         reason = f"{type(e).__name__}: {str(e)[:220]}"
         ctx.log(f"HTML engine failed ({reason}); rendering with Pillow instead", "warn")
@@ -1546,7 +1739,8 @@ def _render_html(ctx, *, vcfg, W, H, FPS, total, nframes, wav, music, msettings=
     ctx.step(label, "done", f"{total:.1f}s video · {stats['frames_per_second']} frames/s · "
                             f"{stats.get('workers', 1)} browser(s)")
     ctx.log(f"Render time: {stats['seconds']}s for {stats['frames']} frames with {stats.get('workers', 1)} "
-            f"browser(s) at once ({stats['frames_per_second']} frames/s)")
+            f"browser(s) at once ({stats['frames_per_second']} frames/s, "
+            f"{ {'amf': 'AMD', 'nvenc': 'NVIDIA', 'qsv': 'Intel'}.get(stats.get('encoder'), 'CPU')} encoder)")
     ctx.step("Encode H.264 + AAC", "done", f"{out.stat().st_size / 1e6:.1f} MB")
     ctx.step("Thumbnail", "done" if thumb.exists() else "skipped", "frame @0.9s")
     return {"video_path": str(out), "thumb_path": str(thumb), "size_mb": out.stat().st_size / 1e6,
@@ -1587,6 +1781,14 @@ def render(ctx, topic: dict, script: dict, title: str) -> dict:
     end_pad = max(0.2, min(1.5, float(vcfg.get("end_padding_seconds", 0.7))))
     speech_end = max((e for _, e in times), default=dur) if marks else dur
     heard_end = last_sound(wav)
+    if marks:
+        try:
+            ctx.sync_stats = qa.sync_stats(times, heard_end)
+            if not qa.sync_check(ctx.sync_stats)["ok"]:
+                ctx.log(f"Word timing: {qa.sync_check(ctx.sync_stats)['detail']}; captions and scenes may "
+                        "not match the voice", "warn")
+        except AttributeError:
+            pass  # a test context that does not take attributes
     if heard_end > speech_end + 0.05:
         ctx.log(f"Ending: the voice is still audible until {heard_end:.2f}s (word timings end at "
                 f"{speech_end:.2f}s); the video runs to the end of the voice", "warn")
@@ -1624,7 +1826,7 @@ def render(ctx, topic: dict, script: dict, title: str) -> dict:
     chunk_d = choose_chunking(words, times)
     ctx.step("Design analysis", "done", f"{theme} · {font_d['chosen']} · {chunk_d['chosen']} words/caption")
     _record_design(ctx, theme_d, font_d, chunk_d, caption_mode)
-    keywords = [topic["topic"]] + [s["visual_keyword"] for s in script["scenes"]] + [topic["topic"], topic["topic"]]
+    keywords = [hook_query(topic)] + [s["visual_keyword"] for s in script["scenes"]] + [topic["topic"], topic["topic"]]
     bgs, photos, clips, asset_credits = [], 0, 0, []
     free_photos = 0
     cache = config.DATA / "cache"
@@ -1799,12 +2001,14 @@ def render(ctx, topic: dict, script: dict, title: str) -> dict:
             # Clothes in the pack's accent colour, so the host belongs to the reel's look.
             clothing = styles.css_vars(style_pack, [_hex(c) for c in colors], _hex(ACCENT))["--accent"]
             try:
-                presenter = characters.presenter_spec(wav, FPS, total, topic["topic"], clothing)
+                presenter = characters.presenter_spec(wav, FPS, total, topic["topic"], clothing,
+                                                      voice=vcfg.get("voice"))
             except Exception as e:  # a presenter problem must not stop the reel
                 ctx.log(f"Presenter: not drawn ({type(e).__name__}: {str(e)[:120]})", "warn")
             if presenter:
-                ctx.log(f"Presenter: Open Peeps ({presenter['look']['hair']}, glasses "
-                        f"{presenter['look']['glasses']}) · mouth open on "
+                ctx.log(f"Presenter: Open Peeps ({presenter['look']['gender']} host for voice "
+                        f"{vcfg.get('voice')}: {presenter['look']['hair']}, glasses "
+                        f"{presenter['look']['glasses']}, beard {presenter['look']['facial_hair']}) · mouth open on "
                         f"{100 * presenter['mouth'].count('1') // max(1, len(presenter['mouth']))}% of frames")
         for m in motion_plan:
             if m["scene"] < len(plan_scenes):
@@ -1812,9 +2016,20 @@ def render(ctx, topic: dict, script: dict, title: str) -> dict:
         ctx.log(f"Design: style pack '{styles.pack(style_pack)['label']}' · motion "
                 + ", ".join(f"{m['enter']}/{m['transition']}" for m in motion_plan[:4])
                 + (" …" if len(motion_plan) > 4 else ""))
-    # Free photos now that the look is known (backgrounds only, so the plan above did not need them).
+    # Free photos now that the look is known: photo cards join the scenes' pictures, the hook's
+    # photo is a background.
+    cards_before = sum(1 for e in visual_plan if e for p in [e] + (e.get("alternates") or []) if p.get("photo"))
     free_photos, photo_seconds = add_free_photos(ctx, want_free, bgs, plan_scenes, keywords, cache, W, H,
-                                                 msettings, engine, style_pack, asset_credits, workdir)
+                                                 msettings, engine, style_pack, asset_credits, workdir,
+                                                 visual_plan=visual_plan if visual_plan else None, beats=beats,
+                                                 topic=topic)
+    if visual_plan and sum(1 for e in visual_plan if e for p in [e] + (e.get("alternates") or [])
+                           if p.get("photo")) > cards_before:
+        visual_summary = summarise_visuals(visual_plan)
+        pts, br, why = scoring.visual_points(visual_summary)
+        decisions.score(ctx, "visuals", pts, br, why + " (with photo cards)")
+        (workdir / "visual_plan.json").write_text(
+            json.dumps(visual_plan, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
     if asset_credits:
         (workdir / "assets.json").write_text(json.dumps(asset_credits, indent=2, ensure_ascii=False),
                                              encoding="utf-8")
@@ -1859,16 +2074,24 @@ def render(ctx, topic: dict, script: dict, title: str) -> dict:
                                                  "music": music[0].name if music else None}}
     ctx.partial("video", {"plan": plan})
     ctx.step(f"Render {nframes} frames @ {FPS}fps", "running", "0%")
-    credits: list[str] = []  # credit lines the caption must carry (only CC BY assets add one)
+    # credit lines the caption must carry (only CC BY assets add one: photos, animated emoji)
+    credits: list[str] = list(dict.fromkeys(c["credit_line"] for c in asset_credits if c.get("credit_line")))
 
     if engine == "html":
+        cta_entry = None
+        if design.get("cta_card", True) and style_pack and kinds[cta_index] == "cta":
+            cta_entry = cta_card_entry(script, plan_scenes, visual_plan, cta_title,
+                                       scene_t[cta_index][1] - scene_t[cta_index][0])
+            if cta_entry:
+                plan_scenes[cta_index]["visual"] = cta_entry["label"]
+                ctx.log(f"CTA: comment card with a recap of {len(cta_entry['data']['recap'])} point(s)")
         result = _render_html(
             ctx, vcfg=vcfg, W=W, H=H, FPS=FPS, total=total, nframes=nframes, wav=wav, words=words,
             times=times, chunk_d=chunk_d, caption_mode=caption_mode, kinds=kinds, scene_t=scene_t,
             beats=beats, bgs=bgs, plan_scenes=plan_scenes, visual_plan=visual_plan,
             cta_index=cta_index, recap_entry=recap_entry, colors=colors, music=music,
             style_pack=style_pack, motion_plan=motion_plan, msettings=msettings, credits=credits,
-            design=design, presenter=presenter, sound_notes=sound_notes)
+            design=design, presenter=presenter, sound_notes=sound_notes, cta_entry=cta_entry)
         if result is not None:
             plan["effects"] = result.get("effects")
             plan["render_seconds"] = result.get("render_seconds")
@@ -1882,7 +2105,7 @@ def render(ctx, topic: dict, script: dict, title: str) -> dict:
                     "duration": round(total, 2), "fps": FPS, "frames": nframes, "resolution": f"{W}x{H}",
                     "size_mb": round(size_mb, 1), "theme": theme, "stock_photos": photos,
                     "free_photos": free_photos, "credits": credits, "loudness": result.get("loudness"),
-                    "word_timings": len(marks), "plan": plan, "pacing": pacing, "engine": "html"}
+                    "word_timings": len(marks), "voice_engine": getattr(ctx, "voice_engine", "edge"), "plan": plan, "pacing": pacing, "engine": "html"}
         plan["engine"] = "pillow"
 
     overlay = make_overlay(W, H)
@@ -2085,4 +2308,4 @@ def render(ctx, topic: dict, script: dict, title: str) -> dict:
     return {"video_path": str(out), "thumb_path": str(thumb), "duration": round(total, 2),
             "fps": FPS, "frames": nframes, "resolution": f"{W}x{H}", "size_mb": round(size_mb, 1),
             "theme": theme, "stock_photos": photos, "free_photos": free_photos, "credits": [],
-            "word_timings": len(marks), "plan": plan, "pacing": pacing, "engine": "pillow"}
+            "word_timings": len(marks), "voice_engine": getattr(ctx, "voice_engine", "edge"), "plan": plan, "pacing": pacing, "engine": "pillow"}

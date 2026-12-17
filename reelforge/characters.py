@@ -22,9 +22,39 @@ from . import library
 HAIR = ["afro", "bangs", "bun", "buns", "cornrows", "dreads1", "flatTop", "grayShort", "hijab", "long",
         "longCurly", "medium1", "medium2", "mediumBangs", "mediumStraight", "noHair2", "pomp", "shaved2",
         "short1", "short2", "short3", "short4", "short5", "twists", "twists2", "turban"]
+# The host must match the voice: run 23 had a male voice (Madhur) and a host with long hair.
+# Sorted by drawing every Open Peeps head; styles that read as either (afro, dreads) are left out.
+MALE_HAIR = ["flatTop", "grayShort", "noHair2", "pomp", "shaved1", "shaved2", "short1", "short2", "short3",
+             "short4", "short5", "turban", "twists2"]
+FEMALE_HAIR = ["bangs", "bun", "bun2", "buns", "hijab", "long", "longBangs", "longCurly", "medium1", "medium2",
+               "medium3", "mediumBangs", "mediumStraight"]
+FACIAL_HAIR = ["", "moustache1", "", "goatee1", "full", "chin"]  # male hosts only; a third have none
+# Edge TTS voices offered in Settings, and other common ones.
+VOICE_GENDER = {
+    "hi-IN-MadhurNeural": "male", "hi-IN-SwaraNeural": "female",
+    "en-IN-PrabhatNeural": "male", "en-IN-NeerjaNeural": "female", "en-IN-NeerjaExpressiveNeural": "female",
+    "en-IN-AaravNeural": "male", "en-IN-AashiNeural": "female", "en-IN-KavyaNeural": "female",
+    "en-US-AvaNeural": "female", "en-US-EmmaNeural": "female", "en-US-JennyNeural": "female",
+    "en-US-AriaNeural": "female", "en-US-MichelleNeural": "female", "en-US-AnaNeural": "female",
+    "en-US-AndrewMultilingualNeural": "male", "en-US-AndrewNeural": "male", "en-US-BrianNeural": "male",
+    "en-US-GuyNeural": "male", "en-US-ChristopherNeural": "male", "en-US-EricNeural": "male",
+    "en-US-RogerNeural": "male", "en-US-SteffanNeural": "male",
+    "en-GB-RyanNeural": "male", "en-GB-ThomasNeural": "male", "en-GB-SoniaNeural": "female",
+    "en-GB-LibbyNeural": "female", "en-GB-MaisieNeural": "female",
+}
 SKIN = ["#694d3d", "#ae5d29", "#d08b5b", "#edb98a", "#ffdbb4", "#c58c5f"]
 HAIR_COLOUR = ["#2c1b18", "#4a312c", "#724133", "#a55728", "#0e0e0e"]
 FACES = {"closed": "smile", "open": "explaining", "blink": "eyesClosed"}
+
+
+def voice_gender(voice: str | None) -> str | None:
+    """'male', 'female' or None (an unknown voice: any host)."""
+    if not voice:
+        return None
+    if voice in VOICE_GENDER:
+        return VOICE_GENDER[voice]
+    low = voice.lower()
+    return next((g for name, g in VOICE_GENDER.items() if name.lower() == low), None)
 
 
 def _seed(text: str) -> int:
@@ -75,13 +105,18 @@ def blink_frames(fps: int, duration: float, mouth: str, seed: int) -> list[int]:
 
 
 def presenter_spec(wav: Path, fps: int, duration: float, seed_text: str, clothing: str,
-                   side: str = "right") -> dict | None:
-    """Everything reel.js needs to draw the presenter, or None if Open Peeps is not downloaded."""
+                   side: str = "right", voice: str | None = None) -> dict | None:
+    """Everything reel.js needs to draw the presenter, or None if Open Peeps is not downloaded.
+
+    ``voice`` (the Edge TTS voice name) decides whether the host is a man or a woman.
+    """
     parts = library.peeps()
     if not parts or not parts.get("face"):
         return None
     seed = _seed(seed_text)
-    hair = [h for h in HAIR if h in parts["head"]] or list(parts["head"])
+    gender = voice_gender(voice)
+    styles = MALE_HAIR if gender == "male" else FEMALE_HAIR if gender == "female" else HAIR
+    hair = [h for h in styles if h in parts["head"]] or [h for h in HAIR if h in parts["head"]] or list(parts["head"])
     head = hair[seed % len(hair)]
     skin = SKIN[(seed >> 5) % len(SKIN)]
     hair_colour = HAIR_COLOUR[(seed >> 9) % len(HAIR_COLOUR)]
@@ -97,6 +132,12 @@ def presenter_spec(wav: Path, fps: int, duration: float, seed_text: str, clothin
         accessory = f'<g transform="{tf["accessories"]}">{paint(parts["accessories"][glasses])}</g>'
     else:
         accessory = ""
+    beard = FACIAL_HAIR[(seed >> 17) % len(FACIAL_HAIR)] if gender == "male" else ""
+    if beard and beard in parts.get("facialHair", {}) and "facialHair" in tf:
+        # drawn over the face, so it stays while the mouth opens and closes
+        accessory += f'<g transform="{tf["facialHair"]}">{paint(parts["facialHair"][beard])}</g>'
+    else:
+        beard = ""
     faces = {state: f'<g transform="{tf["face"]}">{paint(parts["face"][name])}</g>'
              for state, name in FACES.items() if name in parts["face"]}
     if "closed" not in faces or "open" not in faces:
@@ -104,5 +145,6 @@ def presenter_spec(wav: Path, fps: int, duration: float, seed_text: str, clothin
     mouth = mouth_track(wav, fps, duration)
     return {"viewBox": parts.get("viewBox", "0 0 704 704"), "body": body, "accessory": accessory,
             "faces": faces, "mouth": mouth, "blinks": blink_frames(fps, duration, mouth, seed), "fps": fps,
-            "side": side, "look": {"hair": head, "skin": skin, "glasses": glasses or "none"},
+            "side": side, "look": {"hair": head, "skin": skin, "glasses": glasses or "none",
+                                   "gender": gender or "any", "facial_hair": beard or "none"},
             "credit": "Open Peeps by Pablo Stanley (CC0)"}

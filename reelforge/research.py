@@ -6,6 +6,7 @@ automate AI chat websites, bypass CAPTCHAs, or require search API keys.
 from __future__ import annotations
 
 import re
+import time
 from urllib.parse import quote_plus, urlparse
 
 from . import factcheck, ollama_web
@@ -437,28 +438,45 @@ def enrich_topics(ctx, topics: list[dict]) -> list[dict]:
     max_sources = max(1, int(cfg.get("max_sources_per_topic", 2)))
     min_relevance = max(0.0, min(1.0, float(cfg.get("min_relevance", DEFAULT_MIN_RELEVANCE))))
     use_ollama_web = cfg.get("ollama_web", True) and ollama_web.available()
-    with sync_playwright() as pw:
-        pw_browser = pw.chromium.launch(headless=cfg.get("headless", True))
-        context = pw_browser.new_context(
-            locale="en-US",
-            user_agent="Mozilla/5.0 (compatible; ReelForgeResearch/1.0; +local research tool)",
-        )
-        page = context.new_page()
-        try:
-            for topic in topics:
-                web = (_research_ollama(topic, max_sources, min_relevance) if use_ollama_web
-                       else {"sources": [], "facts": [], "rejected": []})
-                browser_research = _research_topic(page, topic, max_sources, min_relevance)
-                topic["research"] = _merge_research(web, browser_research, max_sources)
-                quality = research_quality(topic["research"])
-                topic["research"]["quality"] = quality
-                _record_pages(ctx, topic, min_relevance)
-                ctx.log(f"Research for '{topic['topic']}': {quality['sources']} sources, "
-                        f"{quality['facts']} facts · quality {quality['level']} "
-                        f"({quality['rejected_pages']} unrelated page(s) rejected)",
-                        "info" if quality["level"] == "good" else "warn")
-                for page_info in topic["research"].get("rejected", [])[:3]:
-                    ctx.log(f"  rejected '{page_info['title'][:60]}': {page_info['reason']}")
-        finally:
-            pw_browser.close()
+    headless = cfg.get("headless", True)
+    # One browser per topic, all at once (research.parallel_topics, default 3): each topic reads
+    # 3-4 pages, and pages mostly wait for the network, so 3 topics take about as long as one.
+    workers = max(1, min(len(topics), int(cfg.get("parallel_topics", 3) or 1)))
+    started = time.time()
+
+    def one(topic: dict) -> dict:
+        web = (_research_ollama(topic, max_sources, min_relevance) if use_ollama_web
+               else {"sources": [], "facts": [], "rejected": []})
+        with sync_playwright() as pw:  # Playwright's sync API needs its own instance per thread
+            pw_browser = pw.chromium.launch(headless=headless)
+            try:
+                context = pw_browser.new_context(
+                    locale="en-US",
+                    user_agent="Mozilla/5.0 (compatible; ReelForgeResearch/1.0; +local research tool)",
+                )
+                browser_research = _research_topic(context.new_page(), topic, max_sources, min_relevance)
+            finally:
+                pw_browser.close()
+        return _merge_research(web, browser_research, max_sources)
+
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="research") as pool:
+        futures = [pool.submit(one, topic) for topic in topics]
+        for topic, future in zip(topics, futures):
+            try:
+                topic["research"] = future.result()
+            except Exception as e:  # one topic's browser failing must not cost the others
+                topic["research"] = {"sources": [], "facts": [], "rejected": []}
+                ctx.log(f"Research for '{topic['topic']}' failed ({type(e).__name__}: {str(e)[:120]})", "warn")
+            quality = research_quality(topic["research"])
+            topic["research"]["quality"] = quality
+            _record_pages(ctx, topic, min_relevance)
+            ctx.log(f"Research for '{topic['topic']}': {quality['sources']} sources, "
+                    f"{quality['facts']} facts · quality {quality['level']} "
+                    f"({quality['rejected_pages']} unrelated page(s) rejected)",
+                    "info" if quality["level"] == "good" else "warn")
+            for page_info in topic["research"].get("rejected", [])[:3]:
+                ctx.log(f"  rejected '{page_info['title'][:60]}': {page_info['reason']}")
+    ctx.log(f"Research: {len(topics)} topics in {time.time() - started:.1f}s ({workers} browsers at once)")
     return topics

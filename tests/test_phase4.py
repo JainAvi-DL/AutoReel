@@ -183,6 +183,23 @@ def test_presenter_spec_is_the_same_person_for_the_same_topic(tmp_path):
     assert "CC0" in a["credit"]
 
 
+def test_the_host_matches_the_voice(tmp_path):
+    # Run 23: Madhur (a male voice) with a long-haired host.
+    wav = _wav(tmp_path / "v.wav", [(0.5, 0.0), (1.0, 0.4)])
+    topics = ["The Science of Localized Micro-climates and Urban Temperature Spikes", "GPS and Einstein",
+              "Gemini Titanium", "Mumbai heat", "AI radiologists", "Smart TV privacy"]
+    for t in topics:
+        man = characters.presenter_spec(wav, 10, 1.5, t, "#ff5a1f", voice="hi-IN-MadhurNeural")
+        woman = characters.presenter_spec(wav, 10, 1.5, t, "#ff5a1f", voice="hi-IN-SwaraNeural")
+        assert man["look"]["hair"] in characters.MALE_HAIR and man["look"]["gender"] == "male"
+        assert woman["look"]["hair"] in characters.FEMALE_HAIR and woman["look"]["facial_hair"] == "none"
+    assert characters.voice_gender("en-IN-PrabhatNeural") == "male"
+    assert characters.voice_gender("some-new-voice") is None          # unknown: any host, as before
+    beards = {characters.presenter_spec(wav, 10, 1.5, t, "#ff5a1f", voice="hi-IN-MadhurNeural")["look"]["facial_hair"]
+              for t in topics + ["a", "b", "c", "d", "e", "f"]}
+    assert len(beards) > 1                                             # some hosts have a beard, some not
+
+
 # ---------------------------------------------------------------- 2.5D, 3D, stickers
 
 def _photo(path: Path) -> Path:

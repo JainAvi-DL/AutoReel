@@ -338,13 +338,20 @@ function buildPresenter(stage, comp) {
   });
   // Big and centred on the hook and the ending card, small in the corner while a card is shown.
   TL.fromTo(box, { yPercent: 115 }, { yPercent: 0, duration: 0.6, ease: "back.out(1.4)", immediateRender: false }, 0.35);
+  // The phrase caption moves right while the host is small, so it no longer covers her body
+  // (runs 22-23: only her head showed beside the caption box).
+  const cap = document.getElementById("cap");
   comp.scenes.forEach((sc, i) => {
     const big = sc.kind === "hook" || sc.kind === "loop" || !sc.visual;
     const at = Math.max(0, sc.start - (i ? 0.1 : 0));
     // small: 30 px lower so the head clears the card's bottom edge and stays above the caption
     const to = { x: big ? 270 : 0, y: big ? 0 : 30, scale: big ? 1 : 0.46 };
-    if (i === 0) TL.set(box, to, 0);
-    else TL.to(box, { ...to, duration: 0.45, ease: "power3.inOut" }, at);
+    const capTo = { left: big ? 60 : 262 };
+    if (i === 0) { TL.set(box, to, 0); if (cap) TL.set(cap, capTo, 0); }
+    else {
+      TL.to(box, { ...to, duration: 0.45, ease: "power3.inOut" }, at);
+      if (cap) TL.to(cap, { ...capTo, duration: 0.45, ease: "power3.inOut" }, at);
+    }
   });
   return box;
 }

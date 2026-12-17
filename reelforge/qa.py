@@ -212,9 +212,29 @@ def video_stats(path: Path, ffmpeg: str, sample_fps: float = 2.0) -> dict:
             "longest_still": round(longest / sample_fps, 1), "size_mb": round(Path(path).stat().st_size / 1e6, 1)}
 
 
-def render_checks(stats: dict, expected: float, max_still: float = 4.5) -> list[dict]:
+MAX_WORDS_PER_SECOND = 7.0   # TTS speaks ~2.5-3.5 words/s; more means the word timings are wrong
+
+
+def sync_stats(times: list[tuple[float, float]], heard_end: float, window: int = 8) -> dict:
+    """How well the word timings follow the voice: the fastest 8-word stretch and how much
+    of the voice the words cover (run 26: 30 words in 5 s, then 9 words over 18 s)."""
+    if len(times) < window or heard_end <= 0:
+        return {"fastest": 0.0, "coverage": 1.0}
+    fastest = max(window / max(0.05, times[i + window - 1][1] - times[i][0]) for i in range(len(times) - window + 1))
+    return {"fastest": round(fastest, 1), "coverage": round(min(1.0, times[-1][1] / heard_end), 2)}
+
+
+def sync_check(stats: dict) -> dict:
+    ok = stats["fastest"] <= MAX_WORDS_PER_SECOND and stats["coverage"] >= 0.85
+    return check("words follow the voice", ok,
+                 f"fastest {stats['fastest']} words/s (max {MAX_WORDS_PER_SECOND:g}), words cover "
+                 f"{stats['coverage']:.0%} of the voice", weight=1.5)
+
+
+def render_checks(stats: dict, expected: float, max_still: float = 4.5, sync: dict | None = None) -> list[dict]:
     minutes = max(stats["duration"], 1.0) / 60
-    return [
+    extra = [sync_check(sync)] if sync else []
+    return extra + [
         check("video and audio streams", stats["has_video"] and stats["has_audio"],
               "both present" if stats["has_audio"] else "no audio track", blocking=True, weight=2.0),
         check("duration matches the voice", abs(stats["duration"] - expected) <= 0.6,

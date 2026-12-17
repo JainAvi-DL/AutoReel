@@ -8,12 +8,13 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import re
 import threading
 import time
 import traceback
 from pathlib import Path
 
-from . import config, db, events, factcheck, llm, power, qa, research, scoring
+from . import config, db, events, factcheck, llm, net, power, qa, research, scoring
 from . import decisions as decisions_mod
 from .stages import critic, director, metadata, script, trends, upload, video
 
@@ -21,6 +22,32 @@ log = logging.getLogger("reelforge")
 STAGES = ["trends", "script", "critic", "video", "metadata", "upload"]
 _run_lock = threading.Lock()
 _upload_lock = threading.Lock()
+_STOP = threading.Event()        # set by stop_run(); the run stops at its next log/step/progress
+_current: dict = {"run_id": None}
+
+
+class RunStopped(BaseException):
+    """The user pressed Stop. A BaseException, so the stages' own ``except Exception`` fallbacks
+    (Pillow instead of the browser, offline scripts...) do not swallow it."""
+
+
+def stop_run(run_id: int | None = None) -> bool:
+    """Ask the running pipeline to stop. Returns False if that run is not running.
+
+    The run stops at its next checkpoint: a log line, a step, or a render progress update
+    (every few seconds while rendering). A single AI call or web request still finishes first.
+    """
+    if not _run_lock.locked() or (run_id is not None and _current["run_id"] not in (None, run_id)):
+        return False
+    _STOP.set()
+    if _current["run_id"] is not None:
+        events.publish("run", run_id=_current["run_id"], status="stopping")
+    return True
+
+
+def check_stop() -> None:
+    if _STOP.is_set():
+        raise RunStopped()
 
 
 class Ctx:
@@ -38,6 +65,7 @@ class Ctx:
 
     def step(self, label: str, status: str = "running", detail: str = "", stage: str | None = None):
         """Sub-step inside a stage (shown as a row inside the stage box on the pipeline board)."""
+        check_stop()
         stage = stage or self.stage
         lst = self.steps.setdefault(stage, [])
         item = next((s for s in lst if s["label"] == label), None)
@@ -71,12 +99,14 @@ class Ctx:
         events.publish("partial", run_id=self.run_id, stage=stage, patch=patch)
 
     def log(self, msg: str, level: str = "info"):
+        check_stop()
         db.insert("logs", run_id=self.run_id, ts=db.now(), level=level, stage=self.stage, msg=msg)
         events.publish("log", run_id=self.run_id, stage=self.stage, level=level, msg=msg)
         getattr(log, "warning" if level == "warn" else level if level in ("info", "error") else "info")(
             "[run %s][%s] %s", self.run_id, self.stage, msg)
 
     def progress(self, pct: int, note: str = ""):
+        check_stop()
         events.publish("progress", run_id=self.run_id, stage=self.stage, pct=pct, note=note)
 
     def begin(self, stage: str):
@@ -163,7 +193,12 @@ def unverified_names(topic: dict, sc: dict, meta: dict | None = None) -> list[st
     for scene in sc.get("scenes", []):
         texts += [scene.get("narration", ""), scene.get("on_screen_text", "")]
     if meta:
-        texts += [meta.get("title", ""), meta.get("caption", "")]
+        # Credit lines ("Photo: ... CC BY 2.0 (https://flickr...)") are added by us, not claims
+        # (run 24 flagged a Flickr address as an unverified name).
+        credits = set(meta.get("credits") or [])
+        caption = "\n".join(line for line in str(meta.get("caption", "")).splitlines()
+                            if line.strip() not in credits and not line.strip().startswith("Photo: "))
+        texts += [meta.get("title", ""), re.sub(r"https?://\S+", " ", caption)]
     return factcheck.ungrounded_names(texts, evidence)
 
 
@@ -174,6 +209,9 @@ def quality_flags(topic: dict, vid: dict, writer: str | None, cfg: dict,
                   sc: dict | None = None, meta: dict | None = None) -> list[str]:
     """Warnings for the Approval queue: things a human should check before approving."""
     flags = []
+    if vid.get("voice_engine") == "sapi":
+        flags.append("Voice: Edge TTS failed 3 times, so the Windows fallback voice was used (robotic, English "
+                     "accent). Re-run before posting.")
     research_cfg = cfg.get("research", {})
     research = topic.get("research")
     quality = (research or {}).get("quality") or {}
@@ -290,6 +328,17 @@ def _run_pipeline(run_id: int, awake: bool = False):
     if awake:
         ctx.log("Keeping the computer awake until this run finishes "
                 "(closing the lid still puts it to sleep)")
+    _STOP.clear()
+    _current["run_id"] = run_id
+    try:
+        t0 = time.time()
+        if net.install():
+            ctx.log(f"Network: IPv6 works ({time.time() - t0:.1f}s check)")
+        else:
+            ctx.log("Network: IPv6 does not answer on this network, so Python connects over IPv4 only "
+                    "(otherwise every AI call waits ~21 s per IPv6 address)", "warn")
+    except Exception as e:  # never stop a run for the network check
+        ctx.log(f"Network check skipped ({type(e).__name__})", "warn")
     try:
         # 1 ─ Trends
         ctx.begin("trends")
@@ -538,7 +587,23 @@ def _run_pipeline(run_id: int, awake: bool = False):
             ctx.log("Reel ready — waiting in the Approval Queue for you to publish")
             db.update("runs", {"id": run_id}, status="awaiting_approval", finished=db.now())
             events.publish("run", run_id=run_id, status="awaiting_approval")
+    except RunStopped:
+        _STOP.clear()
+        stage = ctx.stage
+        for s in ctx.steps.get(stage, []):
+            if s["status"] == "running":
+                s.update(status="skipped", finished=db.now())
+        db.update("stages", {"run_id": run_id, "stage": stage}, status="skipped", finished=db.now(),
+                  steps=json.dumps(ctx.steps.get(stage, [])))
+        for s in STAGES[STAGES.index(stage) + 1 if stage in STAGES else 0:]:
+            db.update("stages", {"run_id": run_id, "stage": s}, status="skipped")
+        db.insert("logs", run_id=run_id, ts=db.now(), level="warn", stage=stage,
+                  msg=f"Run stopped by you during '{stage}'")
+        db.update("runs", {"id": run_id}, status="stopped", error="stopped by the user", finished=db.now())
+        events.publish("stage", run_id=run_id, stage=stage, status="skipped")
+        events.publish("run", run_id=run_id, status="stopped")
     except Exception as e:
+        _STOP.clear()  # a stop pressed now must not interrupt the failure report
         ctx.log(f"{type(e).__name__}: {e}", "error")
         log.debug(traceback.format_exc())
         ctx.fail_open_steps(ctx.stage)
@@ -547,6 +612,8 @@ def _run_pipeline(run_id: int, awake: bool = False):
         events.publish("stage", run_id=run_id, stage=ctx.stage, status="failed")
         events.publish("run", run_id=run_id, status="failed")
     finally:
+        _STOP.clear()
+        _current["run_id"] = None
         _run_lock.release()
 
 

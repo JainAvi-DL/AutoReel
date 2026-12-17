@@ -55,7 +55,10 @@ a.back{color:var(--t2);text-decoration:none;font-size:12px;border:1px solid var(
 .ruler .tk{position:absolute;bottom:0;width:1px;background:var(--ln2);height:6px}.ruler .tk.b{height:11px;background:var(--t3)}
 .ruler .lb{position:absolute;top:2px;font:10px Consolas,monospace;color:var(--t3);transform:translateX(3px)}
 .ruler .rendered{position:absolute;left:0;top:0;height:3px;background:var(--good);width:0;transition:width .3s}
-.tracks{position:relative;overflow:hidden}
+/* 10 tracks do not fit in the 236 px timeline: scroll down for VOICE, SOUND FX and MUSIC */
+.tracks{position:relative;overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;scrollbar-color:#2a3242 transparent}
+.tracks::-webkit-scrollbar{width:8px}.tracks::-webkit-scrollbar-thumb{background:#2a3242;border-radius:4px}
+.sb.stop{background:#3a1216;border-color:#7a2a31;color:#ff8a8a}.sb.stop:hover{background:#4d161c}
 .trk{display:grid;grid-template-columns:92px 1fr;height:30px;border-bottom:1px solid #161b25}
 .trk .lab{display:flex;align-items:center;gap:6px;padding:0 10px;font-size:10.5px;font-weight:700;color:var(--t3);letter-spacing:.4px;background:#0e1218;border-right:1px solid var(--ln)}
 .trk .lab b{color:var(--t2);font:700 10px Consolas,monospace;background:var(--p3);padding:1px 4px;border-radius:4px}
@@ -70,7 +73,7 @@ a.back{color:var(--t2);text-decoration:none;font-size:12px;border:1px solid var(
 .clip .cl{position:relative;z-index:1}
 .dia{position:absolute;top:9px;width:11px;height:11px;background:var(--acc);transform:rotate(45deg);border-radius:2px;margin-left:-5px;animation:drop .3s}
 @keyframes drop{from{transform:scale(.6) translateY(-6px);opacity:0}}
-.playhead{position:absolute;top:0;bottom:0;width:2px;background:var(--acc);left:92px;z-index:5;pointer-events:none;box-shadow:0 0 8px var(--acc)}
+.playhead{position:absolute;top:0;min-height:100%;width:2px;background:var(--acc);left:92px;z-index:5;pointer-events:none;box-shadow:0 0 8px var(--acc)}
 .playhead::before{content:"";position:absolute;top:-1px;left:-5px;border:6px solid transparent;border-top:8px solid var(--acc)}
 .empty-hint{position:absolute;inset:0;display:grid;place-items:center;color:var(--t3);font-size:12px;pointer-events:none}
 /* left assets */
@@ -218,6 +221,7 @@ a.back{color:var(--t2);text-decoration:none;font-size:12px;border:1px solid var(
     <div class="logo">R</div><b>ReelForge Studio</b>
     <select id="runpick"></select>
     <button class="sb run" id="runnow" title="Start a new pipeline run">▶ Run pipeline</button>
+    <button class="sb stop" id="stoprun" title="Stop this run (it stops after the current step)" style="display:none">■ Stop</button>
     <div class="chips" id="chips" style="display:none"></div>
     <div class="sp">
       <span class="live" id="live"><i></i>LIVE</span>
@@ -262,7 +266,7 @@ async function waitFor(fn,tick){for(;;){const v=fn();if(v)return v;if(tick)tick(
 const st=n=>R?.stages.find(s=>s.stage===n)||{status:"pending",steps:[],output:null};
 const out=n=>st(n).output||{};
 const ended=n=>["done","skipped","failed","waiting"].includes(st(n).status);
-const runOver=()=>["failed","rejected"].includes(R?.status);
+const runOver=()=>["failed","rejected","stopped"].includes(R?.status);
 const fmtT=t=>{t=Math.max(0,t);const m=Math.floor(t/60),s=t%60;return String(m).padStart(2,"0")+":"+s.toFixed(2).padStart(5,"0")};
 
 /* ───────── activity line ───────── */
@@ -301,7 +305,13 @@ $("#runnow").onclick=async()=>{const b=$("#runnow");b.disabled=true;b.textConten
   try{const r=await fetch("/api/run",{method:"POST"});if(r.status===409){b.textContent="● Run in progress";return}
     const j=await r.json();follow=true;await picker(j.run_id);load(j.run_id);}
   catch(e){b.disabled=false;b.textContent="▶ Run pipeline";}};
-function runBtn(){const b=$("#runnow");const busy=R&&R.status==="running";b.disabled=!!busy;b.textContent=busy?"● Running…":"▶ Run pipeline";}
+function runBtn(){const b=$("#runnow");const busy=R&&R.status==="running";b.disabled=!!busy;b.textContent=busy?"● Running…":"▶ Run pipeline";
+  const s=$("#stoprun");s.style.display=busy?"":"none";if(!busy){s.disabled=false;s.textContent="■ Stop";}}
+$("#stoprun").onclick=async()=>{if(!R||R.status!=="running")return;
+  if(!confirm(`Stop run #${R.id}? It stops after the step it is doing now; nothing is posted.`))return;
+  const s=$("#stoprun");s.disabled=true;s.textContent="■ Stopping…";
+  try{const r=await fetch(`/api/runs/${R.id}/stop`,{method:"POST"});if(!r.ok){s.textContent="■ Not running";}}
+  catch(e){s.disabled=false;s.textContent="■ Stop";}};
 
 /* ───────── agent cursor ───────── */
 const cur=$("#cursor"),ghost=$("#ghost");let cx=innerWidth/2,cy=innerHeight/2;
@@ -329,7 +339,8 @@ function grow(el){requestAnimationFrame(()=>el.querySelectorAll(".tr i").forEach
 const scol=v=>v>=75?"var(--good)":v>=55?"var(--blue)":"var(--warn)";
 
 /* ───────── timeline ───────── */
-function buildTracks(){$("#tracks").innerHTML=TRACKS.map(([k,id,l])=>`<div class="trk"><div class="lab"><b>${id}</b>${l}</div><div class="lane" id="ln-${k}"></div></div>`).join("")+`<div class="playhead" id="ph"></div>`;}
+function buildTracks(){$("#tracks").innerHTML=TRACKS.map(([k,id,l])=>`<div class="trk"><div class="lab"><b>${id}</b>${l}</div><div class="lane" id="ln-${k}"></div></div>`).join("")+`<div class="playhead" id="ph"></div>`;
+  $("#ph").style.height=(TRACKS.length*30)+"px";}  // the playhead spans every track, also the ones scrolled into view
 function ruler(d){DUR=d;const r=$("#ruler");r.querySelectorAll(".tk,.lb").forEach(e=>e.remove());const w=r.clientWidth;
   for(let s=0;s<=Math.ceil(d);s++){const x=s/d*w;const t=document.createElement("div");t.className="tk"+(s%5===0?" b":"");t.style.left=x+"px";r.appendChild(t);
     if(s%5===0){const l=document.createElement("div");l.className="lb";l.style.left=x+"px";l.textContent="0:"+String(s).padStart(2,"0");r.appendChild(l);}}
@@ -338,7 +349,7 @@ function lane(k){return $("#ln-"+k)}
 function clip(k,start,end,cls,html,extra=""){const el=document.createElement("div");el.className="clip "+cls;el.style.left=(start/DUR*100)+"%";el.style.width=Math.max(.4,(end-start)/DUR*100)+"%";
   el.innerHTML=html;if(extra)el.setAttribute("style",el.getAttribute("style")+";"+extra);lane(k).appendChild(el);return el;}
 function setPH(t){const lw=$("#ruler").clientWidth;$("#ph").style.left=(92+t/DUR*lw)+"px";$("#tc").textContent=fmtT(t);}
-function laneSlot(k,t){const l=lane(k).getBoundingClientRect();return{x:l.left+Math.min(t/DUR,0.98)*l.width+20,y:l.top+l.height/2}}
+function laneSlot(k,t){lane(k).scrollIntoView({block:"nearest"});const l=lane(k).getBoundingClientRect();return{x:l.left+Math.min(t/DUR,0.98)*l.width+20,y:l.top+l.height/2}}
 function hint(msg){const t=$("#tracks");t.querySelector(".empty-hint")?.remove();if(msg){const h=document.createElement("div");h.className="empty-hint";h.textContent=msg;t.appendChild(h);}}
 function waveform(canvas,words,d,color="#38e0b0"){const w=canvas.width=canvas.clientWidth*2,h=canvas.height=canvas.clientHeight*2;const c=canvas.getContext("2d");c.fillStyle=color;
   let seed=7;const rnd=()=>((seed=(seed*16807)%2147483647)/2147483647);
@@ -679,7 +690,7 @@ async function direct(){
     await run(sceneUpload);finish();
   }catch(e){if(e!==CANCEL){console.error(e);act("Studio error: "+e.message);}}
 }
-function finish(){chips(null);if(runOver())act(R.status==="rejected"?"Run rejected by the critic":"Run failed: "+(R.error||""),"");}
+function finish(){chips(null);if(runOver())act(R.status==="rejected"?"Run rejected by the critic":R.status==="stopped"?"Run stopped by you":"Run failed: "+(R.error||""),"");}
 
 /* ═════════ data & live events ═════════ */
 async function load(id){R=await api("/api/runs/"+id);R.cfg=(await api("/api/config"));PROG={};previewTs=Date.now();
@@ -701,7 +712,8 @@ function connect(){const es=new EventSource("/api/events");
     else if(m.kind==="partial"&&s){s.output={...(s.output||{}),...m.patch};}
     else if(m.kind==="progress"){PROG[m.stage]=m.pct;pipe();}
     else if(m.kind==="preview"){previewTs=Date.now();}
-    else if(m.kind==="run"){R.status=m.status;pipe();runBtn();$("#live").classList.toggle("on",m.status==="running"||m.status==="awaiting_approval");}
+    else if(m.kind==="run"&&m.status==="stopping"){const s=$("#stoprun");s.disabled=true;s.textContent="■ Stopping…";act("Stopping the run","after the step it is doing now");}
+    else if(m.kind==="run"){R.status=m.status;pipe();runBtn();$("#live").classList.toggle("on",m.status==="running"||m.status==="awaiting_approval");if(m.status==="stopped")finish();}
   };es.onerror=()=>{es.close();setTimeout(connect,3000)};}
 setInterval(()=>{if(R)$("#actE").textContent=(R.status==="running"?"elapsed ":"run took ")+(()=>{const s=Math.round((R.status==="running"?Date.now()/1000:(R.finished||Date.now()/1000))-R.started);return Math.floor(s/60)+"m "+(s%60)+"s"})()},1000);
 addEventListener("resize",()=>{if(DUR)ruler(DUR)});

@@ -314,14 +314,21 @@ _LABEL_LEAD = {"of", "the", "a", "an"}
 # Verbs and fillers right after a number: "81.4% had at least one major error" gave the label
 # "had" in run 20; skipping them gives "major error".
 _LABEL_SKIP = _LABEL_LEAD | {"had", "has", "have", "were", "was", "are", "is", "got", "saw", "showed", "at",
-                             "least", "most", "more", "one", "contained", "included", "reported"}
+                             "least", "most", "more", "one", "contained", "included", "reported",
+                             # "$5 million in total damages" (run 25 labelled it "It sought")
+                             "in", "worth"}
+_PRONOUNS = {"it", "they", "we", "he", "she", "this", "that", "its", "their", "which", "who"}
+WEAK_LABELS = {"as low", "as high", "as much", "as many", "as little", "as few", "low", "high", "as", "up",
+               "only", "just", "nearly", "almost", "around", "about", "over", "under"}
 _LABEL_STOP = {"per", "because", "since", "across", "via", "than", "like", "and", "or"}
+COMPARATIVES = ("fewer", "less", "more", "higher", "lower", "faster", "slower", "cheaper", "better", "smaller",
+                "larger", "bigger", "longer", "shorter", "stronger", "weaker", "hotter", "colder")
 
 
 def _label_after(text: str, end: int) -> str:
     """The noun phrase right after a number: '17,458 labelled keystrokes over...'."""
     words = []
-    for token in re.findall(r"[A-Za-z][A-Za-z'-]*|[,.;:!?()]", text[end:end + 80]):
+    for token in re.findall(r"[A-Za-z][A-Za-z'-]*|[,.;:!?()/]|\d+", text[end:end + 80]):
         if not token[0].isalpha():
             break
         low = token.lower()
@@ -339,13 +346,15 @@ def _label_after(text: str, end: int) -> str:
 
 
 def _label_before(text: str, start: int) -> str:
-    chunk = re.split(r"[,.;:!?()]", text[max(0, start - 70):start])[-1]
+    chunk = re.split(r"[,.;:!?()/]", text[max(0, start - 70):start])[-1]
     words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9'-]*", chunk)
              if w.lower() not in ("about", "around", "nearly", "approximately", "only", "just",
                                   "over", "under", "roughly", "almost", "up", "to")]
     words = words[-4:]
     while words and words[-1].lower() in STOP:
         words.pop()  # "satellites move at" -> "satellites move"
+    if words and words[0].lower() in _PRONOUNS:
+        return ""  # "It sought": a pronoun and a verb say nothing on a card
     return " ".join(words)
 
 
@@ -388,12 +397,20 @@ def numbers(text: str, include_years: bool = False) -> list[dict]:
             continue
         # Counts, big numbers, multipliers and "130 ms of vibration" read best with the words
         # after the number; plain measurements ("satellites move at 3874 m/s") with the words before.
-        after_first = (not unit or unit.lower() in BIG_WORDS | MULTIPLIERS
+        # "16% fewer tool calls than Neon": the comparison after the number is what it measures
+        # (run 22 labelled it "other Gemini models", the words before it).
+        comparative = re.match(rf"\s+({'|'.join(COMPARATIVES)})\b", text[end:], re.I)
+        after_first = (not unit or unit.lower() in BIG_WORDS | MULTIPLIERS or comparative
                        or re.match(r"\s+(?:of|per)\b", text[end:], re.I))
-        if after_first:
+        if comparative:
+            rest = _label_after(text, comparative.end() + end)
+            label = f"{comparative.group(1)} {rest}".strip()
+        elif after_first:
             label = _label_after(text, end) or (_label_before(text, start) if unit else "")
         else:
             label = _label_before(text, start) or _label_after(text, end)
+        if label.lower() in WEAK_LABELS:
+            label = _label_after(text, end) or label  # "as low as 40 MB CPU": "CPU", not "as low"
         if not unit and not is_year and not label:
             continue  # unlabelled number: nothing to explain it on screen
         score = 0.0

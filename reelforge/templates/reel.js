@@ -586,6 +586,72 @@ C.map = (entry) => {
   } };
 };
 
+// A free photo in a frame: dark packs get a glass frame with a light sweep, light packs a taped
+// polaroid. The photo opens like a shutter, then drifts (Ken Burns) for as long as it is shown.
+C.photo = (entry) => {
+  const d = entry.data || {}, card = el("div", "card photo");
+  const frame = el("div", "pf", card), ph = el("div", "ph", frame), img = el("img", "", ph);
+  img.src = d.src || "";
+  const sweep = el("div", "sweep", ph);
+  if (COMP.style.light) { el("i", "tape t1", frame); el("i", "tape t2", frame); }
+  if (d.credit) el("div", "credit", frame, d.credit);
+  const r = rng(String(d.src || "").length * 7 + 3), dir = r() < 0.5 ? -1 : 1;
+  return { node: card, enter(at) {
+    TL.fromTo(frame, { y: 70, rotation: dir * 4, autoAlpha: 0 },
+      { y: 0, rotation: COMP.style.light ? dir * -1.6 : 0, autoAlpha: 1, duration: 0.5, ease: "back.out(1.5)", immediateRender: false }, at);
+    TL.fromTo(ph, { clipPath: "inset(0% 50% 0% 50%)" }, { clipPath: "inset(0% 0% 0% 0%)", duration: 0.55, ease: "power3.inOut", immediateRender: false }, at + 0.05);
+    TL.fromTo(img, { scale: 1.22, xPercent: dir * 3 }, { scale: 1.06, xPercent: -dir * 2, duration: 5, ease: "none", immediateRender: false }, at);
+    TL.fromTo(sweep, { xPercent: -160 }, { xPercent: 160, duration: 0.9, ease: "power2.inOut", immediateRender: false }, at + 0.45);
+  } };
+};
+
+// The ending card: a recap (ticks), the ask in big type, its question, and the action buttons.
+C.cta = (entry) => {
+  const d = entry.data || {}, ic = d.icons || {}, card = el("div", "card cta");
+  const rows = [];
+  if ((d.recap || []).length) {
+    el("div", "chip", card, "RECAP");
+    const list = el("div", "recap", card);
+    d.recap.slice(0, 3).forEach(t => {
+      const row = el("div", "rr", list);
+      const tick = icon(row, "rt", ic.tick);
+      el("span", "", row, t);
+      rows.push([row, tick]);
+    });
+  }
+  const ask = el("div", "ask", card);
+  const ws = words(ask, d.text || "");
+  const q = d.question ? el("div", "q", card, d.question) : null;
+  const bar = el("div", "acts", card);
+  const btn = {};
+  ["like", "comment", "share", "save"].forEach(k => {
+    const b = el("div", "act a-" + k, bar);
+    if (ic[k]) icon(b, "", ic[k]);
+    if (k === "comment") el("i", "ripple", b);
+    btn[k] = b;
+  });
+  const hold = Math.max(1.5, d.seconds || 4);
+  return { node: card, enter(at) {
+    fit(ask, rows.length ? 190 : 300, 46);
+    rows.forEach(([row, tick], i) => {
+      TL.fromTo(row, { x: -90, autoAlpha: 0 }, { x: 0, autoAlpha: 1, duration: 0.35, ease: "power3.out", immediateRender: false }, at + 0.1 + i * 0.22);
+      if (tick) TL.fromTo(tick, { scale: 0, rotation: -60 }, { scale: 1, rotation: 0, duration: 0.4, ease: "back.out(2.6)", immediateRender: false }, at + 0.25 + i * 0.22);
+    });
+    const t1 = at + 0.2 + rows.length * 0.22;
+    TL.fromTo(ws, { y: 50, autoAlpha: 0 }, { y: 0, autoAlpha: 1, duration: 0.4, ease: "back.out(1.8)", stagger: 0.06, immediateRender: false }, t1);
+    if (q) TL.fromTo(q, { autoAlpha: 0, y: 16 }, { autoAlpha: 1, y: 0, duration: 0.35, immediateRender: false }, t1 + 0.35);
+    const t2 = t1 + 0.5;
+    TL.fromTo(Object.values(btn), { scale: 0, autoAlpha: 0 }, { scale: 1, autoAlpha: 1, duration: 0.35, ease: "back.out(2.4)", stagger: 0.09, immediateRender: false }, t2);
+    // the like turns red with a pop, then the comment button pulses until the scene ends
+    TL.to(btn.like, { scale: 1.25, duration: 0.14, yoyo: true, repeat: 1, ease: "power2.out" }, t2 + 0.55);
+    TL.to(btn.like, { color: "#ff3355", duration: 0.1 }, t2 + 0.55);
+    const ripple = btn.comment.querySelector(".ripple");
+    const pulses = Math.max(1, Math.floor((at + hold - (t2 + 0.9)) / 0.9));
+    TL.fromTo(ripple, { scale: 0.6, autoAlpha: 0.8 }, { scale: 1.9, autoAlpha: 0, duration: 0.9, repeat: pulses - 1, ease: "power1.out", immediateRender: false }, t2 + 0.9);
+    TL.to(btn.comment, { scale: 1.12, duration: 0.45, yoyo: true, repeat: pulses * 2 - 1, ease: "sine.inOut" }, t2 + 0.9);
+  } };
+};
+
 C.local_asset = (entry) => {
   const card = el("div", "card asset"), img = el("img", "", card);
   img.src = entry.asset_src || "";
@@ -629,7 +695,7 @@ function buildScene(stage, sc, i, comp, nextTransition) {
 
   const card = sc.kind === "hook" || sc.kind === "loop";
   const beats = (sc.beats && sc.beats.length ? sc.beats : [[s, e]]);
-  const titleInVisual = sc.visual && sc.visual.kind === "headline" && !card;
+  const titleInVisual = sc.visual && (sc.visual.kind === "headline" || sc.visual.kind === "cta") && !card;
   let titleBox = null;
   if (comp.show.titles && sc.title && !titleInVisual) {
     titleBox = el("div", "title", root);
@@ -681,16 +747,29 @@ function buildScene(stage, sc, i, comp, nextTransition) {
     beats.slice(1).forEach(([b], k0) => {
       const k = k0 + 1;
       if (parts.length > 1) {
-        const prev = (k - 1) % parts.length, cur = k % parts.length;
-        if (prev !== cur) {
-          TL.to(items[prev], { autoAlpha: 0, duration: 0.18 }, b);
-          TL.to(items[cur], { autoAlpha: 1, duration: 0.18 }, b);
-          if (!entered.has(cur)) { parts[cur].enter(b + 0.05); entered.add(cur); }
+        // More beats than pictures: the last picture stays (with a jump-zoom) instead of the
+        // first one coming back (run 24 showed the same photo on beats 1 and 3).
+        const prev = Math.min(k - 1, parts.length - 1), cur = Math.min(k, parts.length - 1);
+        if (prev === cur) {
+          TL.to(vz, { scale: k % 2 ? 1.07 : 1, duration: 0.14, ease: "power2.out" }, b);
+        } else {
+          // Out, then in: the old card leaves before the new one arrives, so two cards' words
+          // never overlap (runs 22-23 cross-faded them into one unreadable frame). The side
+          // alternates, so beats feel like a swipe through cards.
+          const dir = k % 2 ? 1 : -1;
+          TL.to(items[prev], { autoAlpha: 0, x: -dir * 110, scale: 0.95, duration: 0.16, ease: "power2.in" }, b - 0.06);
+          TL.fromTo(items[cur], { autoAlpha: 0, x: dir * 140, scale: 0.97 },
+            { autoAlpha: 1, x: 0, scale: 1, duration: 0.34, ease: "power3.out", immediateRender: false }, b + 0.08);
+          if (!entered.has(cur)) { parts[cur].enter(b + 0.12); entered.add(cur); }
         }
       } else {
         TL.to(vz, { scale: k % 2 ? 1.07 : 1, duration: 0.14, ease: "power2.out" }, b);  // jump-zoom
       }
     });
+    // Once the scene title has gone (beat 2), the picture moves up into its space and grows:
+    // the top third was empty for the rest of the scene.
+    if (titleBox && !card && sc.kind !== "cta" && beats.length > 1)
+      TL.to(vis, { y: -100, scale: 1.09, duration: 0.45, ease: "power2.inOut" }, beats[1][0]);
   } else if (!card) {
     beats.slice(1).forEach(([b], k0) => TL.to(bgz, { scale: (k0 + 1) % 2 ? 1.08 : 1, duration: 0.14, ease: "power2.out" }, b));
   }
@@ -698,6 +777,12 @@ function buildScene(stage, sc, i, comp, nextTransition) {
   if (motion.emphasis && !card && (e - s) > 1.6) {
     const at = beats.length > 1 ? beats[0][0] + Math.min(1.3, (beats[0][1] - beats[0][0]) * 0.55) : s + Math.min(1.8, (e - s) * 0.5);
     emphasize(motion.emphasis, at, mainCard, titleBox);
+  }
+  // The scene's words and cards leave just before the next scene arrives, so the transition
+  // blends backgrounds, not two titles (run 22's hook title showed through scene 1's title).
+  if (i < comp.scenes.length - 1 && e - s > 0.6) {
+    const fg = [root.querySelector(".vis"), titleBox].concat(Array.from(root.querySelectorAll(".emoji, .sticker"))).filter(Boolean);
+    if (fg.length) TL.to(fg, { autoAlpha: 0, duration: 0.12, ease: "power1.in" }, e - 0.1);
   }
 }
 

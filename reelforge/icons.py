@@ -110,7 +110,19 @@ SYNONYMS = {
     "benchmark": ["gauge"], "scan": ["scan"], "radiology": ["scan"], "radiologist": ["stethoscope"],
     "driving": ["car"], "crypto": ["bitcoin"], "bitcoin": ["bitcoin"], "debt": ["hand-coins"],
     "prediction": ["sparkles"], "hype": ["megaphone"], "myth": ["circle-help"],
+    # "1962: 7.4°C RECORD" got Tabler's record-mail (a voicemail tape) in run 23
+    "record": ["trophy"], "records": ["trophy"], "historical": ["history"], "history": ["history"],
 }
+
+
+def named(name: str) -> dict | None:
+    """One icon by its exact name (Lucide first), e.g. 'heart' for the comment card."""
+    icons, by_name, _ = _index()
+    i = _named(name, icons, by_name) if icons else None
+    if i is None:
+        return None
+    icon = icons[i]
+    return {"set": icon["set"], "name": icon["name"], "svg": icon["svg"]}
 
 
 def negated(text: str) -> str | None:

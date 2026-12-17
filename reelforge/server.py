@@ -11,7 +11,7 @@ from pathlib import Path
 from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 
-from . import config, db, events, llm, orchestrator
+from . import config, db, events, llm, net, orchestrator
 from .stages import critic
 
 app = FastAPI(title="ReelForge")
@@ -21,6 +21,7 @@ STATIC = Path(__file__).parent / "static"
 @app.on_event("startup")
 def _startup():
     db.init()
+    net.install()  # IPv4 only when the network drops IPv6 (phone hotspots): ~21 s saved per address
     orchestrator.start_scheduler()
     threading.Thread(target=llm.available, daemon=True).start()  # warm the credential check
 
@@ -115,6 +116,14 @@ def run_now():
     if rid is None:
         raise HTTPException(409, "A run is already in progress")
     return {"run_id": rid}
+
+
+@app.post("/api/runs/{run_id}/stop")
+def stop_run(run_id: int):
+    """Stop a run that is still preparing (Studio and dashboard Stop buttons)."""
+    if not orchestrator.stop_run(run_id):
+        raise HTTPException(409, "That run is not running")
+    return {"run_id": run_id, "status": "stopping"}
 
 
 @app.get("/api/runs")

@@ -1,8 +1,9 @@
 """Free media for scenes: public-domain photos, the trend's own source page, and sound effects.
 
-* Photos come from Openverse (``license=cc0,pdm`` only: CC0 and Public Domain Mark, no credit
-  needed) and NASA's image library (US-government works). Every pick gets points for
-  relevance, size and portrait shape, and the decision is logged with the rejected options.
+* Photos come from Openverse and Wikimedia Commons (CC0 and public domain; CC BY too when
+  ``media.credit_photos`` is on, with the author credited in the caption) and NASA's image
+  library (US-government works). Every pick gets points for relevance, size and portrait
+  shape, and the decision is logged with the rejected options.
 * ``screenshot_page`` captures the trend's source page (e.g. a GitHub repo) so a scene can
   show the real thing in a browser window.
 * ``mix_sfx`` lays the project's generated sound effects (whoosh, pop, tick, ding, boom)
@@ -62,23 +63,98 @@ def _polite(min_gap: float = 1.05) -> None:
     _last_call[0] = time.time()
 
 
+# Free licences. CC0 and public domain need nothing; CC BY needs the author's name in the
+# caption (credit_line). ShareAlike (BY-SA), NonCommercial (NC) and NoDerivatives (ND) are
+# never used: they would put conditions on the whole reel.
+NO_CREDIT = ("cc0", "pdm")
+WITH_CREDIT = ("by",)
+ALLOW_CREDIT = [True]  # media.credit_photos; set by find_photo
+
+
+def needs_credit(item: dict) -> bool:
+    lic = str(item.get("licence", "")).lower()
+    return not (lic in NO_CREDIT or "public domain" in lic or lic.startswith("pd") or lic.startswith("nasa"))
+
+
+def credit_line(item: dict) -> str:
+    """'Photo: <title> by <author>, CC BY 2.0 (<page>)' for the caption, or '' when none is needed."""
+    if not needs_credit(item):
+        return ""
+    title = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()[:60]
+    who = re.sub(r"\s+", " ", str(item.get("creator") or "unknown author")).strip()[:50]
+    return (f"Photo: {title + ' by ' if title else ''}{who}, {item.get('licence_name') or item.get('licence')}"
+            + (f" ({item['page']})" if item.get("page") else ""))
+
+
 def search_openverse(query: str, limit: int = 12) -> list[dict]:
     import requests
 
+    allowed = NO_CREDIT + (WITH_CREDIT if ALLOW_CREDIT[0] else ())
     _polite()
-    r = requests.get(OPENVERSE, params={"q": query, "license": "cc0,pdm", "page_size": limit,
+    r = requests.get(OPENVERSE, params={"q": query, "license": ",".join(allowed), "page_size": limit,
                                         "mature": "false"},
                      headers=UA, timeout=HTTP_TIMEOUT)
     r.raise_for_status()
     out = []
     for x in r.json().get("results", []):
-        if x.get("license") not in ("cc0", "pdm"):
+        if x.get("license") not in allowed:
             continue
+        version = x.get("license_version") or ""
         out.append({"provider": "openverse", "url": x.get("url"), "title": x.get("title") or "",
                     "tags": [t.get("name", "") for t in x.get("tags") or []],
                     "width": x.get("width") or 0, "height": x.get("height") or 0,
-                    "licence": x["license"].upper(), "page": x.get("foreign_landing_url") or "",
-                    "creator": x.get("creator") or ""})
+                    "licence": x["license"].upper(),
+                    "licence_name": (f"CC {x['license'].upper()} {version}".strip() if x["license"] in WITH_CREDIT
+                                     else x["license"].upper()),
+                    "page": x.get("foreign_landing_url") or "", "creator": x.get("creator") or ""})
+    return out
+
+
+COMMONS = "https://commons.wikimedia.org/w/api.php"
+
+
+def commons_licence(meta: dict) -> tuple[str, str] | None:
+    """(code, readable name) of a Commons file's licence when it is free enough, else None."""
+    def val(key):
+        return re.sub(r"<[^>]+>", "", str((meta.get(key) or {}).get("value", ""))).strip()
+    code, name = val("License").lower(), val("LicenseShortName")
+    low = f"{code} {name.lower()}"
+    if re.search(r"(?:^|[\s-])(?:sa|nc|nd)(?:[\s-]|$)|fair use|non-free", low):
+        return None
+    if code in ("cc0", "pd") or code.startswith("pd") or "public domain" in low or low.startswith("cc0"):
+        return "pdm", name or "Public domain"
+    if re.match(r"cc-by-\d", code) or re.match(r"cc by \d", name.lower()):
+        return ("by", name or code.upper()) if ALLOW_CREDIT[0] else None
+    return None
+
+
+def search_commons(query: str, limit: int = 12) -> list[dict]:
+    """Wikimedia Commons photos (no key needed). Strong on places, buildings, science and history."""
+    import requests
+
+    r = requests.get(COMMONS, params={
+        "action": "query", "format": "json", "generator": "search", "gsrnamespace": 6,
+        "gsrsearch": f"{query} filetype:bitmap", "gsrlimit": limit, "prop": "imageinfo",
+        "iiprop": "url|size|extmetadata", "iiurlwidth": 1280,
+        "iiextmetadatafilter": "License|LicenseShortName|Artist|ObjectName|ImageDescription|Categories"},
+        headers=UA, timeout=HTTP_TIMEOUT)
+    r.raise_for_status()
+    out = []
+    for page in ((r.json().get("query") or {}).get("pages") or {}).values():
+        info = (page.get("imageinfo") or [{}])[0]
+        meta = info.get("extmetadata") or {}
+        lic = commons_licence(meta)
+        if not lic or not info.get("thumburl"):
+            continue
+
+        def text(key):
+            return re.sub(r"<[^>]+>|\s+", " ", str((meta.get(key) or {}).get("value", ""))).strip()
+        title = text("ObjectName") or re.sub(r"^File:|\.\w+$", "", page.get("title", ""))
+        out.append({"provider": "commons", "url": info["thumburl"], "title": title[:160],
+                    "tags": [c for c in text("Categories").split("|") if c][:20] + [text("ImageDescription")[:200]],
+                    "width": info.get("width") or 0, "height": info.get("height") or 0,
+                    "licence": lic[0].upper(), "licence_name": lic[1],
+                    "page": info.get("descriptionurl") or "", "creator": text("Artist")[:80]})
     return out
 
 
@@ -111,6 +187,37 @@ _BOOK_TAGS = ("bookid", "bookyear", "bookauthor", "bookpublisher", "booksubject"
               "sysnum", "imagesfrombook", "bldigital", "british library")
 _BOOK_SOURCES = ("flickr.com/photos/britishlibrary", "flickr.com/photos/internetarchivebookimages",
                  "flickr.com/photos/126377022@n07")
+
+
+# Pictures that are mostly words (run 24 showed "Types of Cyberbullying" text over a gas mask for
+# a PHP security scene): their text fights the reel's own titles and is usually off-topic.
+TEXT_IMAGE = re.compile(r"\b(?:infographics?|posters?|flyers?|memes?|slides?|slideshow|screenshots?|banners?|"
+                        r"logos?|quotes?|types? of|ways to|tips (?:for|to)|how to|guide to|cheat ?sheet|"
+                        r"checklist|worksheet|leaflet|brochure|signage|"
+                        # software has no photo, only screenshots (run 26: "9K iOS web browser protection"
+                        # was a screen of a porn filter's search page)
+                        r"(?:web )?browsers?|apps?|ios|android|software|websites?|dashboards?|plugins?|"
+                        r"extensions?|login|homepage|user interface|gui)\b", re.I)
+
+
+TEXT_TAGS = re.compile(r"\b(?:screenshots?|screen ?shots?|screencaps?|screen ?captures?|websites?|web ?pages?|"
+                       r"infographics?|posters?|memes?)\b", re.I)
+# Never in a reel: adult words (run 26's "web browser protection" photo was a screenshot of a porn
+# filter's search page, the word visible on it) and children (privacy; a tech reel never needs them).
+UNSAFE = re.compile(r"\b(?:porn\w*|nude|nudity|naked|sex\w*|xxx|erotic\w*|nsfw|gore|fetish\w*|"
+                    r"child|children|kids?|bab(?:y|ies)|toddlers?|infants?|minors?|schoolgirls?|schoolboys?)\b", re.I)
+
+
+def _photo_text(item: dict) -> str:
+    return f"{item.get('title') or ''} {' '.join(str(t) for t in item.get('tags') or [])}"
+
+
+def is_text_image(item: dict) -> bool:
+    return bool(TEXT_IMAGE.search(item.get("title") or "") or TEXT_TAGS.search(_photo_text(item)))
+
+
+def is_unsafe(item: dict) -> bool:
+    return bool(UNSAFE.search(_photo_text(item)))
 
 
 def is_book_scan(item: dict) -> bool:
@@ -175,7 +282,7 @@ def download_photo(item: dict, path: Path, seconds: float = 25.0) -> None:
 
     seconds = max(1.0, seconds)
     url = item["url"]
-    if "upload.wikimedia.org" in url:
+    if "upload.wikimedia.org" in url and "/thumb/" not in url:  # Commons search already gives a thumbnail
         url = wikimedia_thumb(url, timeout=(min(HTTP_TIMEOUT[0], seconds), min(HTTP_TIMEOUT[1], seconds))) or url
     elif item["provider"] == "openverse":
         _polite()
@@ -187,13 +294,27 @@ def download_photo(item: dict, path: Path, seconds: float = 25.0) -> None:
     path.with_suffix(".json").write_text(json.dumps({**item, "downloaded_from": url}, indent=2), encoding="utf-8")
 
 
-def find_photo(ctx, query: str, scene_label: str, cache: Path, deadline: float | None = None) -> Path | None:
+def context_hits(item: dict, context: str) -> int:
+    """Words of ``context`` (what the reel is about) in a photo's title and tags."""
+    want = {factcheck.stem(w) for w in factcheck.terms(context, generic=False)}
+    text = f"{item.get('title', '')} {' '.join(item.get('tags') or [])}"
+    return len(want & {factcheck.stem(w) for w in factcheck.terms(text, generic=False)})
+
+
+def find_photo(ctx, query: str, scene_label: str, cache: Path, deadline: float | None = None,
+               credit_ok: bool = True, min_side: int = 0, context: str = "") -> Path | None:
     """Best free photo for a scene keyword, or None. Logs every candidate with its points.
 
     ``deadline`` (a ``time.time()`` value) stops further searches once the reel's photo time
     budget is used up, so a slow or offline network can never hold up a run for long.
+    ``credit_ok`` also allows CC BY photos (their credit goes into the caption); ``min_side``
+    rejects photos whose shorter side is smaller (a photo card must not look pixelated).
+    With ``context`` a photo must also share one of its words: run 22's hook searched "gemini
+    titanium" (an AI model) and found a titanium sphere from NASA's Gemini spacecraft.
     """
+    ALLOW_CREDIT[0] = bool(credit_ok)
     words = list(dict.fromkeys(factcheck.terms(query, generic=False)))
+    context_words = factcheck.terms(context, generic=False)
     need = min(MIN_MATCH_WORDS, max(1, len(words)))
     candidates: list[dict] = []
     errors = []
@@ -208,7 +329,7 @@ def find_photo(ctx, query: str, scene_label: str, cache: Path, deadline: float |
         if deadline is not None and time.time() > deadline:
             errors.append("photo time budget used up")
             break
-        for search in ([search_nasa] if set(words) & SPACE_WORDS else []) + [search_openverse]:
+        for search in ([search_nasa] if set(words) & SPACE_WORDS else []) + [search_openverse, search_commons]:
             if not provider_up(search.__name__):
                 errors.append(f"{search.__name__}: skipped (failed to connect recently)")
                 continue
@@ -217,7 +338,11 @@ def find_photo(ctx, query: str, scene_label: str, cache: Path, deadline: float |
                 candidates += _guarded(search, q, left)
             except Exception as e:
                 errors.append(f"{search.__name__}: {type(e).__name__}")
-        if any(photo_relevance(c, query)[0] >= need and not is_book_scan(c) for c in candidates):
+        if any(photo_relevance(c, query)[0] >= need and not is_book_scan(c) and not is_text_image(c)
+               and not is_unsafe(c)
+               and not (min_side and 0 < min(c.get("width") or 0, c.get("height") or 0) < min_side)
+               and not (context_words and context_hits(c, context) == 0)
+               for c in candidates):
             usable_found = True
             break
     if not candidates:
@@ -236,10 +361,19 @@ def find_photo(ctx, query: str, scene_label: str, cache: Path, deadline: float |
         if name in names:  # two photos with the same title: keep their names apart
             name += f" #{len(options) + 1}"
         book = is_book_scan(c)
+        texty = is_text_image(c)
+        unsafe = is_unsafe(c)
+        small = bool(min_side) and 0 < min(c.get("width") or 0, c.get("height") or 0) < min_side
+        off = bool(context_words) and context_hits(c, context) == 0
         opt = decisions.option(name, pts, br,
                                why=(("book-scan illustration, not a photo · " if book else "")
-                                    + f"{hits}/{total} key words · {c['licence']} {c['page']}")[:160],
-                               rejected=hits < need or book)
+                                    + ("a picture of text (poster, slide, screenshot) · " if texty else "")
+                                    + ("adult or child content · " if unsafe else "")
+                                    + (f"too small for a card (< {min_side}px) · " if small else "")
+                                    + ("shares no word with the reel's subject · " if off else "")
+                                    + f"{hits}/{total} key words · {c.get('licence_name') or c['licence']} "
+                                      f"{c['page']}")[:160],
+                               rejected=hits < need or book or texty or unsafe or small or off)
         options.append(opt)
         names.setdefault(opt["name"], c)
         if len(options) >= 24:
@@ -248,8 +382,8 @@ def find_photo(ctx, query: str, scene_label: str, cache: Path, deadline: float |
     best = max(usable, key=lambda o: o["points"]) if usable else None
     decisions.decide(ctx, "media", f"photo for {scene_label} ('{query[:30]}')", options,
                      chosen=best["name"] if best else [],
-                     rule=f"free licences only (CC0, public domain); must share {need} key word(s) "
-                          f"with the scene", detail_lines=3)
+                     rule=(f"free licences only (CC0, public domain{', CC BY with a caption credit' if credit_ok else ''}); "
+                           f"must share {need} key word(s) with the scene"), detail_lines=3)
     if not best:
         return None
     # Download the best photo; if it fails (run 16: two Commons originals refused with 429),
@@ -295,6 +429,9 @@ _CLEAN_JS = r"""() => {
 }"""
 
 
+FEED_URL = re.compile(r"/(?:rss|feed|atom)(?:[/?.]|$)|\.(?:rss|xml)(?:\?|$)|[?&]format=(?:rss|xml)", re.I)
+
+
 def page_usable(title: str, text: str) -> tuple[bool, str]:
     """Is the captured page real content (not a captcha, error or consent wall)?"""
     if BLOCKED_PAGE.search(title or "") or BLOCKED_PAGE.search((text or "")[:600]):
@@ -312,6 +449,8 @@ def screenshot_page(url: str, out: Path, width: int = 1080, max_height: int = 32
     """
     if not url or not url.startswith(("http://", "https://")):
         return None
+    if FEED_URL.search(url):
+        return {"refused": "a feed (RSS/XML), not a page", "url": url}
     from playwright.sync_api import sync_playwright
 
     try:
@@ -322,7 +461,11 @@ def screenshot_page(url: str, out: Path, width: int = 1080, max_height: int = 32
                                         user_agent=BROWSER_UA, locale="en-US")
                 page.set_default_timeout(15000)  # every step (evaluate, screenshot) gives up after 15 s
                 page.goto(url, wait_until="domcontentloaded", timeout=20000)
-                page.wait_for_timeout(1500)
+                try:  # run 22 caught the page with its hero video still a loading spinner
+                    page.wait_for_load_state("networkidle", timeout=6000)
+                except Exception:
+                    pass
+                page.wait_for_timeout(800)
                 info = page.evaluate(_CLEAN_JS)
                 ok, why = page_usable(info.get("title", ""), info.get("text", ""))
                 if not ok:
@@ -374,7 +517,7 @@ def sfx_events(comp: dict) -> list[tuple[float, str, float]]:
             for k in range(int(dur / 0.09)):
                 events.append((s + 0.15 + k * 0.09, "tick", 0.35))
         elif kind in ("headline", "map", "concept", "bar_chart", "table", "timeline", "process", "source_page",
-                      "versus", "model3d"):
+                      "versus", "model3d", "photo", "cta"):
             events.append((s + 0.2, "pop", 0.45))
         if sc.get("kind") == "cta":
             events.append((s + 0.25, "ding", 0.6))
